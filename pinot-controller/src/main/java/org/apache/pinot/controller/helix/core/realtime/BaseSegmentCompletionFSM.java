@@ -19,6 +19,7 @@
 package org.apache.pinot.controller.helix.core.realtime;
 
 import com.google.common.base.Preconditions;
+import java.util.Collections;
 import java.util.HashMap;
 import java.util.HashSet;
 import java.util.Map;
@@ -29,6 +30,9 @@ import org.apache.pinot.common.protocols.SegmentCompletionProtocol;
 import org.apache.pinot.common.utils.HashUtil;
 import org.apache.pinot.common.utils.LLCSegmentName;
 import org.apache.pinot.common.utils.URIUtils;
+import org.apache.pinot.controller.helix.core.realtime.CommitParticipationPolicy.CommitterSelection;
+import org.apache.pinot.controller.helix.core.realtime.CommitSequencePolicy.BuildTimeExtension;
+import org.apache.pinot.controller.helix.core.realtime.CommitSequencePolicy.BuildTimeExtensionStatus;
 import org.apache.pinot.controller.helix.core.realtime.segment.CommittingSegmentDescriptor;
 import org.apache.pinot.spi.stream.StreamPartitionMsgOffset;
 import org.apache.pinot.spi.stream.StreamPartitionMsgOffsetFactory;
@@ -38,7 +42,8 @@ import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 
 
-/// This class implements the FSM on the controller side for each completing segment.
+/// Shared Controller-side FSM for a completing segment.
+/// The commit sequence and participation policies are supplied when the FSM is constructed.
 ///
 /// An FSM is created when we first hear about a segment (typically through the segmentConsumed message).
 /// When an FSM is created, it may have one of two start states (HOLDING, or COMMITTED), depending on the
@@ -54,9 +59,9 @@ import org.slf4j.LoggerFactory;
 /// segmentConsumed() message every so often (SegmentCompletionProtocol.MAX_HOLD_TIME_MS).
 ///
 /// See https://github.com/linkedin/pinot/wiki/Low-level-kafka-consumers
-public class BlockingSegmentCompletionFSM implements SegmentCompletionFSM {
+public class BaseSegmentCompletionFSM implements SegmentCompletionFSM {
 
-  public enum BlockingSegmentCompletionFSMState {
+  enum State {
     PARTIAL_CONSUMING,  // Indicates that at least one replica has reported that it has stopped consuming.
     HOLDING,          // the segment has started finalizing.
     COMMITTER_DECIDED, // We know who the committer will be, we will let them know next time they call segmentConsumed()
@@ -83,7 +88,7 @@ public class BlockingSegmentCompletionFSM implements SegmentCompletionFSM {
 
   public final Logger _logger;
 
-  BlockingSegmentCompletionFSMState _state = BlockingSegmentCompletionFSMState.HOLDING;
+  State _state = State.HOLDING;
       // Typically start off in HOLDING state.
   final long _startTimeMs;
   protected final LLCSegmentName _segmentName;
@@ -106,16 +111,23 @@ public class BlockingSegmentCompletionFSM implements SegmentCompletionFSM {
   // We may need to add some time for the committer come back to us (after the build)? For now 0.
   protected long _maxTimeAllowedToCommitMs;
   protected final String _controllerVipUrl;
+  private final CommitSequencePolicy _sequencePolicy;
+  private final CommitParticipationPolicy _participationPolicy;
+  private final Map<String, StreamPartitionMsgOffset> _reportedOffsets;
 
-  public BlockingSegmentCompletionFSM(PinotLLCRealtimeSegmentManager segmentManager,
+  BaseSegmentCompletionFSM(PinotLLCRealtimeSegmentManager segmentManager,
       SegmentCompletionManager segmentCompletionManager, LLCSegmentName segmentName,
-      SegmentZKMetadata segmentMetadata) {
+      SegmentZKMetadata segmentMetadata, CommitSequencePolicy sequencePolicy,
+      CommitParticipationPolicy participationPolicy) {
+    _sequencePolicy = sequencePolicy;
+    _participationPolicy = participationPolicy;
     _segmentName = segmentName;
     _rawTableName = _segmentName.getTableName();
     _realtimeTableName = TableNameBuilder.REALTIME.tableNameWithType(_rawTableName);
     _numReplicas = segmentMetadata.getNumReplicas();
     _segmentManager = segmentManager;
     _commitStateMap = new HashMap<>(HashUtil.getHashMapCapacity(_numReplicas));
+    _reportedOffsets = Collections.unmodifiableMap(_commitStateMap);
     _excludedServerStateMap = new HashSet<>(_numReplicas);
     _segmentCompletionManager = segmentCompletionManager;
     _startTimeMs = _segmentCompletionManager.getCurrentTimeMs();
@@ -145,7 +157,7 @@ public class BlockingSegmentCompletionFSM implements SegmentCompletionFSM {
     // (see PinotLLCRealtimeSegmentManager). Otherwise the segment protocol calls fail and abort, leaving it to realtime
     // segment validation job to fix it.
     if (segmentMetadata.getStatus().isCompleted()) {
-      _state = BlockingSegmentCompletionFSMState.COMMITTED;
+      _state = State.COMMITTED;
       String endOffset = segmentMetadata.getEndOffset();
       Preconditions.checkState(endOffset != null, "Failed to find end offset for segment: %s", segmentName);
       _winningOffset = _streamPartitionMsgOffsetFactory.create(endOffset);
@@ -155,14 +167,14 @@ public class BlockingSegmentCompletionFSM implements SegmentCompletionFSM {
 
   @Override
   public void transitionToInitialState(String msgType) {
-    if (_state == BlockingSegmentCompletionFSMState.COMMITTED) {
+    if (_state == State.COMMITTED) {
       // Already set; no need to do anything here.
       return;
     }
 
     // If we receive a STOPPED_CONSUMING message before any others, switch to PARTIAL_CONSUMING
     if (SegmentCompletionProtocol.MSG_TYPE_STOPPED_CONSUMING.equals(msgType)) {
-      _state = BlockingSegmentCompletionFSMState.PARTIAL_CONSUMING;
+      _state = State.PARTIAL_CONSUMING;
     }
     // Otherwise, we remain in HOLDING
   }
@@ -175,8 +187,8 @@ public class BlockingSegmentCompletionFSM implements SegmentCompletionFSM {
 
   // SegmentCompletionManager releases the FSM from the hashtable when it is done.
   public boolean isDone() {
-    return _state.equals(BlockingSegmentCompletionFSMState.COMMITTED) || _state.equals(
-        BlockingSegmentCompletionFSMState.ABORTED);
+    return _state.equals(State.COMMITTED) || _state.equals(
+        State.ABORTED);
   }
 
   /// The method is used to decide whether we should reduce segment size and reset when server reports cannot build
@@ -187,8 +199,8 @@ public class BlockingSegmentCompletionFSM implements SegmentCompletionFSM {
   ///
   /// @return boolean
   public boolean isImmutableSegmentCreated() {
-    return _state.equals(BlockingSegmentCompletionFSMState.COMMITTER_UPLOADING) || _state.equals(
-        BlockingSegmentCompletionFSMState.COMMITTING) || _state.equals(BlockingSegmentCompletionFSMState.COMMITTED);
+    return _state.equals(State.COMMITTER_UPLOADING) || _state.equals(
+        State.COMMITTING) || _state.equals(State.COMMITTED);
   }
 
   @Override
@@ -229,14 +241,11 @@ public class BlockingSegmentCompletionFSM implements SegmentCompletionFSM {
         case COMMITTER_NOTIFIED:
           return committerNotifiedConsumed(instanceId, offset, now);
 
-        case COMMITTER_UPLOADING:
-          return committerUploadingConsumed(instanceId, offset, now);
-
-        case COMMITTING:
-          return committingConsumed(instanceId, offset, now);
+        case COMMITTER_UPLOADING, COMMITTING:
+          return processConsumedAfterCommitStart(instanceId, offset, now);
 
         case COMMITTED:
-          return committedConsumed(instanceId, offset);
+          return respondToCompletedSegment(instanceId, offset);
 
         case ABORTED:
           // FSM has been aborted, just return HOLD
@@ -248,16 +257,7 @@ public class BlockingSegmentCompletionFSM implements SegmentCompletionFSM {
     }
   }
 
-  /*
-   * A server has sent segmentConsumed() message. The caller will save the segment if we return
-   * COMMIT_CONTINUE. We need to verify that it is the same server that we notified as the winner
-   * and the offset is the same as what is coming in with the commit. We can then move to
-   * COMMITTER_UPLOADING and wait for the segmentCommitEnd() call.
-   *
-   * In case of discrepancy we move the state machine to ABORTED state so that this FSM is removed
-   * from the map, and things start over. In this case, we respond to the server with a 'hold' so
-   * that they re-transmit their segmentConsumed() message and start over.
-   */
+  /// Acknowledges commit start after the committer is notified and the sequence policy prepares the segment.
   @Override
   public SegmentCompletionProtocol.Response segmentCommitStart(SegmentCompletionProtocol.Request.Params reqParams) {
     String instanceId = reqParams.getInstanceId();
@@ -270,35 +270,21 @@ public class BlockingSegmentCompletionFSM implements SegmentCompletionFSM {
     }
     synchronized (this) {
       _logger.info("Processing segmentCommitStart({}, {})", instanceId, offset);
-      switch (_state) {
-        case PARTIAL_CONSUMING:
-          return partialConsumingCommit(instanceId, offset, now);
-
-        case HOLDING:
-          return holdingCommit(instanceId, offset, now);
-
-        case COMMITTER_DECIDED:
-          return committerDecidedCommit(instanceId, offset, now);
-
-        case COMMITTER_NOTIFIED:
-          return committerNotifiedCommit(reqParams, now);
-
-        case COMMITTER_UPLOADING:
-          return committerUploadingCommit(instanceId, offset, now);
-
-        case COMMITTING:
-          return committingCommit(instanceId, offset, now);
-
-        case COMMITTED:
-          return committedCommit(instanceId, offset);
-
-        case ABORTED:
-          return hold(instanceId, offset);
-
-        default:
-          return fail(instanceId, offset);
-      }
+      return switch (_state) {
+        case PARTIAL_CONSUMING, HOLDING, COMMITTER_DECIDED, COMMITTER_UPLOADING, COMMITTING ->
+            holdCommitStart(instanceId, offset, now);
+        case COMMITTER_NOTIFIED -> committerNotifiedCommit(reqParams, now);
+        case COMMITTED -> respondToCompletedSegment(instanceId, offset);
+        case ABORTED -> hold(instanceId, offset);
+      };
     }
+  }
+
+  private SegmentCompletionProtocol.Response holdCommitStart(String instanceId, StreamPartitionMsgOffset offset,
+      long now) {
+    // An early request waits for a consumed report. A repeat after commit start waits for commit end.
+    SegmentCompletionProtocol.Response response = abortIfTooLateAndReturnHold(now, instanceId, offset);
+    return response != null ? response : hold(instanceId, offset);
   }
 
   @Override
@@ -345,27 +331,28 @@ public class BlockingSegmentCompletionFSM implements SegmentCompletionFSM {
     final long now = _segmentCompletionManager.getCurrentTimeMs();
     synchronized (this) {
       _logger.info("Processing extendBuildTime({}, {}, {})", instanceId, offset, extTimeSec);
-      switch (_state) {
-        case PARTIAL_CONSUMING:
-        case HOLDING:
-        case COMMITTER_DECIDED:
-          return fail(instanceId, offset);
-        case COMMITTER_NOTIFIED:
-          return committerNotifiedExtendBuildTime(instanceId, offset, extTimeSec, now);
-        case COMMITTER_UPLOADING:
-        case COMMITTING:
-        case COMMITTED:
-        case ABORTED:
-        default:
-          return fail(instanceId, offset);
-      }
+      BuildTimeExtension extension = _sequencePolicy.evaluateBuildTimeExtension(_state, instanceId, offset, _winner,
+          _winningOffset, extTimeSec, now, _startTimeMs, _maxTimeAllowedToCommitMs);
+      return switch (extension.status()) {
+        case REJECT -> fail(instanceId, offset);
+        case ABORT_AND_HOLD -> abortLateCommitAndReturnHold(now, instanceId, offset);
+        case ABORT_AND_FAIL -> {
+          _logger.warn("Not accepting lease extension from {} startTime={} requestedTime={}", instanceId, _startTimeMs,
+              extension.deadlineMs());
+          yield abortAndReturnFailed();
+        }
+        case EXTEND, EXTEND_AND_LOG_IF_LATE -> {
+          if (extension.status() == BuildTimeExtensionStatus.EXTEND_AND_LOG_IF_LATE) {
+            logLateCommitAfterStart(now, instanceId, offset);
+          }
+          _maxTimeAllowedToCommitMs = extension.deadlineMs();
+          yield SegmentCompletionProtocol.RESP_PROCESSED;
+        }
+      };
     }
   }
 
-  /*
-   * We can get this call only when the state is COMMITTER_UPLOADING. Also, the instanceId should be equal to
-   * the _winner.
-   */
+  /// Publishes the accepted upload and completes its metadata in the order required by the sequence policy.
   @Override
   public SegmentCompletionProtocol.Response segmentCommitEnd(SegmentCompletionProtocol.Request.Params reqParams,
       CommittingSegmentDescriptor committingSegmentDescriptor) {
@@ -378,21 +365,53 @@ public class BlockingSegmentCompletionFSM implements SegmentCompletionFSM {
         return abortAndReturnFailed();
       }
       _logger.info("Processing segmentCommitEnd({}, {})", instanceId, offset);
-      if (!_state.equals(BlockingSegmentCompletionFSMState.COMMITTER_UPLOADING) || !instanceId.equals(_winner)
+      if (_state != State.COMMITTER_UPLOADING || !instanceId.equals(_winner)
           || offset.compareTo(_winningOffset) != 0) {
-        // State changed while we were out of sync. return a failed commit.
-        _logger.warn("State change during upload: state={} segment={} winner={} winningOffset={}", _state,
-            _segmentName.getSegmentName(), _winner, _winningOffset);
+        return abortUnexpectedCommitEnd();
+      }
+      if (!_sequencePolicy.validateBeforePublish(_segmentManager, _realtimeTableName, _segmentName.getSegmentName(),
+          offset, _streamPartitionMsgOffsetFactory, _logger)) {
         return abortAndReturnFailed();
       }
-      SegmentCompletionProtocol.Response response =
-          commitSegment(reqParams, committingSegmentDescriptor);
-      if (!response.equals(SegmentCompletionProtocol.RESP_COMMIT_SUCCESS)) {
-        return abortAndReturnFailed();
-      } else {
-        return response;
+
+      // Recheck the state after the policy's pre-publication work.
+      if (_state != State.COMMITTER_UPLOADING) {
+        return abortUnexpectedCommitEnd();
       }
+      _logger.info("Committing segment {} at offset {} winner {}", _segmentName.getSegmentName(), offset, instanceId);
+      _state = State.COMMITTING;
+      try {
+        _segmentManager.commitSegmentFile(_realtimeTableName, committingSegmentDescriptor);
+      } catch (Exception e) {
+        _logger.error("Caught exception while committing segment file for segment: {}", _segmentName.getSegmentName(),
+            e);
+        return abortAndReturnFailed();
+      }
+      try {
+        // Save the permanent location supplied by the file commit, using a Controller URL for local segments.
+        if (CommonConstants.Segment.LOCAL_SEGMENT_SCHEME
+            .equalsIgnoreCase(URIUtils.getUri(committingSegmentDescriptor.getSegmentLocation()).getScheme())) {
+          committingSegmentDescriptor.setSegmentLocation(URIUtils
+              .constructDownloadUrl(_controllerVipUrl, TableNameBuilder.extractRawTableName(_realtimeTableName),
+                  _segmentName.getSegmentName()));
+        }
+        _sequencePolicy.completeMetadata(_segmentManager, _realtimeTableName, committingSegmentDescriptor);
+      } catch (Exception e) {
+        _logger.error("Caught exception while committing segment metadata for segment: {}",
+            _segmentName.getSegmentName(), e);
+        return abortAndReturnFailed();
+      }
+
+      _state = State.COMMITTED;
+      _logger.info("Committed segment {} at offset {} winner {}", _segmentName.getSegmentName(), offset, instanceId);
+      return SegmentCompletionProtocol.RESP_COMMIT_SUCCESS;
     }
+  }
+
+  private SegmentCompletionProtocol.Response abortUnexpectedCommitEnd() {
+    _logger.warn("State change during upload: state={} segment={} winner={} winningOffset={}", _state,
+        _segmentName.getSegmentName(), _winner, _winningOffset);
+    return abortAndReturnFailed();
   }
 
   // Helper methods that log the current state and the response sent
@@ -441,14 +460,14 @@ public class BlockingSegmentCompletionFSM implements SegmentCompletionFSM {
 
   protected SegmentCompletionProtocol.Response abortAndReturnHold(long now, String instanceId,
       StreamPartitionMsgOffset offset) {
-    _state = BlockingSegmentCompletionFSMState.ABORTED;
+    _state = State.ABORTED;
     _segmentCompletionManager.getControllerMetrics()
         .addMeteredTableValue(_rawTableName, ControllerMeter.LLC_STATE_MACHINE_ABORTS, 1);
     return hold(instanceId, offset);
   }
 
   protected SegmentCompletionProtocol.Response abortAndReturnFailed() {
-    _state = BlockingSegmentCompletionFSMState.ABORTED;
+    _state = State.ABORTED;
     _segmentCompletionManager.getControllerMetrics()
         .addMeteredTableValue(_rawTableName, ControllerMeter.LLC_STATE_MACHINE_ABORTS, 1);
     return SegmentCompletionProtocol.RESP_FAILED;
@@ -456,13 +475,33 @@ public class BlockingSegmentCompletionFSM implements SegmentCompletionFSM {
 
   protected SegmentCompletionProtocol.Response abortIfTooLateAndReturnHold(long now, String instanceId,
       StreamPartitionMsgOffset offset) {
-    if (now > _maxTimeAllowedToCommitMs) {
-      _logger
-          .warn("{}:Aborting FSM (too late) instance={} offset={} now={} start={}", _state, instanceId, offset, now,
-              _startTimeMs);
-      return abortAndReturnHold(now, instanceId, offset);
+    if (now <= _maxTimeAllowedToCommitMs) {
+      return null;
     }
-    return null;
+    if (_state != State.COMMITTER_UPLOADING && _state != State.COMMITTING) {
+      return abortLateCommitAndReturnHold(now, instanceId, offset);
+    }
+    return switch (_sequencePolicy.onExpiredDeadlineAfterCommitStart()) {
+      case LOG_AND_CONTINUE -> {
+        logLateCommitAfterStart(now, instanceId, offset);
+        yield null;
+      }
+      case ABORT_AND_HOLD -> abortLateCommitAndReturnHold(now, instanceId, offset);
+    };
+  }
+
+  private SegmentCompletionProtocol.Response abortLateCommitAndReturnHold(long now, String instanceId,
+      StreamPartitionMsgOffset offset) {
+    _logger.warn("{}:Aborting FSM (too late) instance={} offset={} now={} start={}", _state, instanceId, offset, now,
+        _startTimeMs);
+    return abortAndReturnHold(now, instanceId, offset);
+  }
+
+  private void logLateCommitAfterStart(long now, String instanceId, StreamPartitionMsgOffset offset) {
+    if (now > _maxTimeAllowedToCommitMs) {
+      _logger.info("{}:Ignoring commit deadline after commit start (too late) instance={} offset={} now={} start={}",
+          _state, instanceId, offset, now, _startTimeMs);
+    }
   }
 
   private int numReplicasToLookFor() {
@@ -474,20 +513,8 @@ public class BlockingSegmentCompletionFSM implements SegmentCompletionFSM {
     // This is the first time we are getting segmentConsumed() for this segment.
     // Some instance thinks we can close this segment, so go to HOLDING state, and process as normal.
     // We will just be looking for less replicas.
-    _state = BlockingSegmentCompletionFSMState.HOLDING;
+    _state = State.HOLDING;
     return holdingConsumed(instanceId, offset, now, stopReason);
-  }
-
-  /*
-   * This is not a good state to get a commit message, but it is possible that the controller failed while in
-   * COMMITTER_NOTIFIED state, and the first message we got in the new controller was a stoppedConsuming
-   * message. As long as the committer is not the one who stopped consuming (which we have already checked before
-   * coming here), we will trust the server that this is a valid commit.
-   */
-  protected SegmentCompletionProtocol.Response partialConsumingCommit(String instanceId,
-      StreamPartitionMsgOffset offset, long now) {
-    // Do the same as HOLDING__commit
-    return processCommitWhileHoldingOrPartialConsuming(instanceId, offset, now);
   }
 
   private SegmentCompletionProtocol.Response partialConsumingStoppedConsuming(String instanceId,
@@ -508,31 +535,20 @@ public class BlockingSegmentCompletionFSM implements SegmentCompletionFSM {
   private SegmentCompletionProtocol.Response holdingConsumed(String instanceId, StreamPartitionMsgOffset offset,
       long now, final String stopReason) {
     SegmentCompletionProtocol.Response response;
-    // If we are past the max time to pick a winner, or we have heard from all replicas,
-    // we are ready to pick a winner.
     if (isWinnerPicked(instanceId, now, stopReason)) {
       if (_winner.equals(instanceId)) {
         _logger.info("{}:Committer notified winner instance={} offset={}", _state, instanceId, offset);
         response = commit(instanceId, offset);
-        _state = BlockingSegmentCompletionFSMState.COMMITTER_NOTIFIED;
+        _state = State.COMMITTER_NOTIFIED;
       } else {
         _logger.info("{}:Committer decided winner={} offset={}", _state, _winner, _winningOffset);
         response = catchup(instanceId, offset);
-        _state = BlockingSegmentCompletionFSMState.COMMITTER_DECIDED;
+        _state = State.COMMITTER_DECIDED;
       }
     } else {
       response = hold(instanceId, offset);
     }
     return response;
-  }
-
-  /*
-   * This not a good state to receive a commit message, but then it may be that the controller
-   * failed over while in the COMMITTER_NOTIFIED state...
-   */
-  protected SegmentCompletionProtocol.Response holdingCommit(String instanceId, StreamPartitionMsgOffset offset,
-      long now) {
-    return processCommitWhileHoldingOrPartialConsuming(instanceId, offset, now);
   }
 
   private SegmentCompletionProtocol.Response holdingStoppedConsuming(String instanceId,
@@ -558,7 +574,7 @@ public class BlockingSegmentCompletionFSM implements SegmentCompletionFSM {
       if (_winningOffset.compareTo(offset) == 0) {
         _logger.info("{}:Notifying winner instance={} offset={}", _state, instanceId, offset);
         response = commit(instanceId, offset);
-        _state = BlockingSegmentCompletionFSMState.COMMITTER_NOTIFIED;
+        _state = State.COMMITTER_NOTIFIED;
       } else {
         // Winner coming back with a different offset.
         _logger
@@ -579,15 +595,6 @@ public class BlockingSegmentCompletionFSM implements SegmentCompletionFSM {
       response = abortAndReturnHold(now, instanceId, offset);
     }
     return response;
-  }
-
-  /*
-   * We have already decided who the committer is, but have not let them know yet. So, we don't expect
-   * a commit() call here.
-   */
-  protected SegmentCompletionProtocol.Response committerDecidedCommit(String instanceId,
-      StreamPartitionMsgOffset offset, long now) {
-    return processCommitWhileHoldingOrPartialConsuming(instanceId, offset, now);
   }
 
   private SegmentCompletionProtocol.Response committerDecidedStoppedConsuming(String instanceId,
@@ -619,7 +626,7 @@ public class BlockingSegmentCompletionFSM implements SegmentCompletionFSM {
         // Something seriously wrong. Abort the FSM
         response = discard(instanceId, offset);
         _logger.warn("{}:Aborting for instance={} offset={}", _state, instanceId, offset);
-        _state = BlockingSegmentCompletionFSMState.ABORTED;
+        _state = State.ABORTED;
       }
     } else {
       // Common case: A different instance is reporting.
@@ -637,21 +644,30 @@ public class BlockingSegmentCompletionFSM implements SegmentCompletionFSM {
     return response;
   }
 
-  /*
-   * We have notified the committer. If we get a consumed message from another server, we can ask them to
-   * catchup (if the offset is lower). If anything else, then we pretty much ask them to hold.
-   */
+  /// Handles start for a notified attempt. The policy runs before the FSM allows the Server to continue.
   protected SegmentCompletionProtocol.Response committerNotifiedCommit(
       SegmentCompletionProtocol.Request.Params reqParams, long now) {
     String instanceId = reqParams.getInstanceId();
     StreamPartitionMsgOffset offset = _streamPartitionMsgOffsetFactory.create(reqParams.getStreamPartitionMsgOffset());
-    SegmentCompletionProtocol.Response response = null;
-    response = checkBadCommitRequest(instanceId, offset, now);
+    SegmentCompletionProtocol.Response response = abortIfTooLateAndReturnHold(now, instanceId, offset);
     if (response != null) {
       return response;
     }
+    // Start compares offsets for the notified winner. End checks both the instance and offset.
+    if (instanceId.equals(_winner) && offset.compareTo(_winningOffset) != 0) {
+      _logger.warn("{}:Aborting FSM (bad commit req) instance={} offset={} now={} winning={}", _state, instanceId,
+          offset, now, _winningOffset);
+      return abortAndReturnHold(now, instanceId, offset);
+    }
+    try {
+      _sequencePolicy.prepareCommitStart(_segmentManager, _realtimeTableName, _segmentName.getSegmentName(), reqParams,
+          _logger);
+    } catch (Exception e) {
+      _logger.error("Failed to commit segment metadata to COMMITTING for segment: {}", _segmentName, e);
+      return abortAndReturnFailed();
+    }
     _logger.info("{}:Uploading for instance={} offset={}", _state, instanceId, offset);
-    _state = BlockingSegmentCompletionFSMState.COMMITTER_UPLOADING;
+    _state = State.COMMITTER_UPLOADING;
     long commitTimeMs = now - _startTimeMs;
     if (commitTimeMs > _initialCommitTimeMs) {
       // We assume that the commit time holds for all partitions. It is possible, though, that one partition
@@ -667,46 +683,9 @@ public class BlockingSegmentCompletionFSM implements SegmentCompletionFSM {
     return processStoppedConsuming(instanceId, offset, reason, false);
   }
 
-  protected SegmentCompletionProtocol.Response committerNotifiedExtendBuildTime(String instanceId,
-      StreamPartitionMsgOffset offset, int extTimeSec, long now) {
-    SegmentCompletionProtocol.Response response = abortIfTooLateAndReturnHold(now, instanceId, offset);
-    if (response == null) {
-      long maxTimeAllowedToCommitMs = now + extTimeSec * 1000;
-      if (maxTimeAllowedToCommitMs
-          > _startTimeMs + SegmentCompletionManager.getMaxCommitTimeForAllSegmentsSeconds() * 1000L) {
-        _logger.warn("Not accepting lease extension from {} startTime={} requestedTime={}", instanceId, _startTimeMs,
-            maxTimeAllowedToCommitMs);
-        return abortAndReturnFailed();
-      }
-      _maxTimeAllowedToCommitMs = maxTimeAllowedToCommitMs;
-      response = SegmentCompletionProtocol.RESP_PROCESSED;
-    }
-    return response;
-  }
-
-  private SegmentCompletionProtocol.Response committerUploadingConsumed(String instanceId,
-      StreamPartitionMsgOffset offset, long now) {
-    return processConsumedAfterCommitStart(instanceId, offset, now);
-  }
-
-  protected SegmentCompletionProtocol.Response committerUploadingCommit(String instanceId,
-      StreamPartitionMsgOffset offset, long now) {
-    return processCommitWhileUploading(instanceId, offset, now);
-  }
-
   private SegmentCompletionProtocol.Response committerUploadingStoppedConsuming(String instanceId,
       StreamPartitionMsgOffset offset, String reason) {
     return processStoppedConsuming(instanceId, offset, reason, false);
-  }
-
-  private SegmentCompletionProtocol.Response committingConsumed(String instanceId, StreamPartitionMsgOffset offset,
-      long now) {
-    return processConsumedAfterCommitStart(instanceId, offset, now);
-  }
-
-  protected SegmentCompletionProtocol.Response committingCommit(String instanceId, StreamPartitionMsgOffset offset,
-      long now) {
-    return processCommitWhileUploading(instanceId, offset, now);
   }
 
   private SegmentCompletionProtocol.Response committingStoppedConsuming(String instanceId,
@@ -714,19 +693,8 @@ public class BlockingSegmentCompletionFSM implements SegmentCompletionFSM {
     return processStoppedConsuming(instanceId, offset, reason, false);
   }
 
-  private SegmentCompletionProtocol.Response committedConsumed(String instanceId, StreamPartitionMsgOffset offset) {
-    // Server reporting an offset on an already completed segment. Depending on the offset, either KEEP or DISCARD.
-    SegmentCompletionProtocol.Response response;
-    if (offset.compareTo(_winningOffset) == 0) {
-      response = keep(instanceId, offset);
-    } else {
-      // Return DISCARD. It is hard to say how long the server will take to complete things.
-      response = discard(instanceId, offset);
-    }
-    return response;
-  }
-
-  protected SegmentCompletionProtocol.Response committedCommit(String instanceId, StreamPartitionMsgOffset offset) {
+  private SegmentCompletionProtocol.Response respondToCompletedSegment(String instanceId,
+      StreamPartitionMsgOffset offset) {
     if (offset.compareTo(_winningOffset) == 0) {
       return keep(instanceId, offset);
     }
@@ -753,178 +721,43 @@ public class BlockingSegmentCompletionFSM implements SegmentCompletionFSM {
     return SegmentCompletionProtocol.RESP_PROCESSED;
   }
 
-  // A common method when the state is > COMMITTER_NOTIFIED.
   protected SegmentCompletionProtocol.Response processConsumedAfterCommitStart(String instanceId,
       StreamPartitionMsgOffset offset, long now) {
-    SegmentCompletionProtocol.Response response;
-    // We have already picked a winner, and may or many not have heard from them.
-    // Common case here is that another server is coming back to us with its offset. We either respond back with
-    // HOLD or CATCHUP.
-    // It may be that we never heard from the committer, or the committer is taking too long to commit the segment.
-    // In that case, we abort the FSM and start afresh (i.e, return HOLD).
-    // If the winner is coming back again, then we have some more conditions to look at.
-    response = abortIfTooLateAndReturnHold(now, instanceId, offset);
+    SegmentCompletionProtocol.Response response = abortIfTooLateAndReturnHold(now, instanceId, offset);
     if (response != null) {
       return response;
     }
     if (instanceId.equals(_winner)) {
-      // The winner is coming back to report its offset. Take a decision based on the offset reported, and whether we
-      // already notified them
-      // Winner is supposedly already in the commit call. Something wrong.
+      // The winner has already started a commit. Abort this attempt so a new report can restart it.
       _logger.warn(
           "{}:Aborting FSM because winner is reporting a segment while it is also committing instance={} offset={} "
               + "now={}", _state, instanceId, offset, now);
-      // Ask them to hold, just in case the committer fails for some reason..
       return abortAndReturnHold(now, instanceId, offset);
     }
-    // Common case: A different instance is reporting.
-    return handleNonWinnerCase(instanceId, offset);
-  }
 
-  protected SegmentCompletionProtocol.Response handleNonWinnerCase(String instanceId,
-      StreamPartitionMsgOffset offset) {
-    if (offset.compareTo(_winningOffset) == 0) {
-      // Wait until winner has posted the segment before asking this server to KEEP the segment.
-      return hold(instanceId, offset);
-    } else if (offset.compareTo(_winningOffset) < 0) {
+    int offsetComparison = offset.compareTo(_winningOffset);
+    if (offsetComparison < 0) {
       return catchup(instanceId, offset);
-    } else {
-      // We have not yet committed, so ask the new responder to hold. They may be the new leader in case the
-      // committer fails.
-      return hold(instanceId, offset);
     }
-  }
-
-  protected SegmentCompletionProtocol.Response commitSegment(SegmentCompletionProtocol.Request.Params reqParams,
-      CommittingSegmentDescriptor committingSegmentDescriptor) {
-    String instanceId = reqParams.getInstanceId();
-    StreamPartitionMsgOffset offset =
-        _streamPartitionMsgOffsetFactory.create(reqParams.getStreamPartitionMsgOffset());
-    if (!_state.equals(BlockingSegmentCompletionFSMState.COMMITTER_UPLOADING)) {
-      // State changed while we were out of sync. return a failed commit.
-      _logger.warn("State change during upload: state={} segment={} winner={} winningOffset={}", _state,
-          _segmentName.getSegmentName(), _winner, _winningOffset);
-      return SegmentCompletionProtocol.RESP_FAILED;
+    if (offsetComparison == 0 && _sequencePolicy.canKeepNonWinnerAfterCommitStart()) {
+      return keep(instanceId, offset);
     }
-    _logger.info("Committing segment {} at offset {} winner {}", _segmentName.getSegmentName(), offset, instanceId);
-    _state = BlockingSegmentCompletionFSMState.COMMITTING;
-    // In case of splitCommit, the segment is uploaded to a unique file name indicated by segmentLocation,
-    // so we need to move the segment file to its permanent location first before committing the metadata.
-    // The committingSegmentDescriptor is then updated with the permanent segment location to be saved in metadata
-    // store.
-    try {
-      _segmentManager.commitSegmentFile(_realtimeTableName, committingSegmentDescriptor);
-    } catch (Exception e) {
-      _logger.error("Caught exception while committing segment file for segment: {}", _segmentName.getSegmentName(),
-          e);
-      return SegmentCompletionProtocol.RESP_FAILED;
-    }
-    try {
-      // Convert to a controller uri if the segment location uses local file scheme.
-      if (CommonConstants.Segment.LOCAL_SEGMENT_SCHEME
-          .equalsIgnoreCase(URIUtils.getUri(committingSegmentDescriptor.getSegmentLocation()).getScheme())) {
-        committingSegmentDescriptor.setSegmentLocation(URIUtils
-            .constructDownloadUrl(_controllerVipUrl, TableNameBuilder.extractRawTableName(_realtimeTableName),
-                _segmentName.getSegmentName()));
-      }
-      commitSegmentMetadata(_realtimeTableName, committingSegmentDescriptor);
-    } catch (Exception e) {
-      _logger
-          .error("Caught exception while committing segment metadata for segment: {}", _segmentName.getSegmentName(),
-              e);
-      return SegmentCompletionProtocol.RESP_FAILED;
-    }
-
-    _state = BlockingSegmentCompletionFSMState.COMMITTED;
-    _logger.info("Committed segment {} at offset {} winner {}", _segmentName.getSegmentName(), offset, instanceId);
-    return SegmentCompletionProtocol.RESP_COMMIT_SUCCESS;
-  }
-
-  protected void commitSegmentMetadata(String realtimeTableName,
-      CommittingSegmentDescriptor committingSegmentDescriptor) {
-    _segmentManager.commitSegmentMetadata(realtimeTableName, committingSegmentDescriptor);
-  }
-
-  private SegmentCompletionProtocol.Response processCommitWhileUploading(String instanceId,
-      StreamPartitionMsgOffset offset, long now) {
-    _logger.info("Processing segmentCommit({}, {})", instanceId, offset);
-    SegmentCompletionProtocol.Response response = abortIfTooLateAndReturnHold(now, instanceId, offset);
-    if (response != null) {
-      return response;
-    }
-    // Another committer (or same) came in while one was uploading. Ask them to hold in case this one fails.
-    return new SegmentCompletionProtocol.Response(
-        new SegmentCompletionProtocol.Response.Params().withStreamPartitionMsgOffset(offset.toString())
-            .withStatus(SegmentCompletionProtocol.ControllerResponseStatus.HOLD));
-  }
-
-  protected SegmentCompletionProtocol.Response checkBadCommitRequest(String instanceId, StreamPartitionMsgOffset offset,
-      long now) {
-    SegmentCompletionProtocol.Response response = abortIfTooLateAndReturnHold(now, instanceId, offset);
-    if (response != null) {
-      return response;
-    } else if (instanceId.equals(_winner) && offset.compareTo(_winningOffset) != 0) {
-      // Hmm. Committer has been notified, but either a different one is committing, or offset is different
-      _logger.warn("{}:Aborting FSM (bad commit req) instance={} offset={} now={} winning={}", _state, instanceId,
-          offset, now, _winningOffset);
-      return abortAndReturnHold(now, instanceId, offset);
-    }
-    return null;
-  }
-
-  private SegmentCompletionProtocol.Response processCommitWhileHoldingOrPartialConsuming(String instanceId,
-      StreamPartitionMsgOffset offset, long now) {
-    _logger.info("Processing segmentCommit({}, {})", instanceId, offset);
-    SegmentCompletionProtocol.Response response = abortIfTooLateAndReturnHold(now, instanceId, offset);
-    if (response != null) {
-      return response;
-    }
-    // We cannot get a commit if we are in this state, so ask them to hold. Maybe we are starting after a failover.
-    // The server will re-send the segmentConsumed message.
     return hold(instanceId, offset);
   }
 
-  /// Pick a winner if we can, preferring the instance that we are handling right now,
-  ///
-  /// We accept the first server to report an offset as long as the server stopped consumption
-  /// due to row limit. The premise is that other servers will also stop at row limit, and there
-  /// is no need to wait for them to report an offset in order to decide on a winner. The state machine takes care
-  /// of the cases where other servers may report different offsets (just in case).
-  ///
-  /// If the above condition is not satisfied (i.e. either this is not the first server, or it did not reach
-  /// row limit), then we can pick a winner only if it is too late to pick a winner, or we have heard from all
-  /// servers.
-  ///
-  /// Otherwise, we wait to hear from more servers.
-  ///
-  /// @param preferredInstance The instance that is reporting in this thread.
-  /// @param now current time
-  /// @param stopReason reason reported by instance for stopping consumption.
-  /// @return true if winner picked, false otherwise.
-  private boolean isWinnerPicked(String preferredInstance, long now, final String stopReason) {
-    if ((SegmentCompletionProtocol.REASON_ROW_LIMIT.equals(stopReason)
-        || SegmentCompletionProtocol.REASON_END_OF_PARTITION_GROUP.equals(stopReason))
-        && _commitStateMap.size() == 1) {
-      _winner = preferredInstance;
-      _winningOffset = _commitStateMap.get(preferredInstance);
-      return true;
-    } else if (now > _maxTimeToPickWinnerMs || _commitStateMap.size() == numReplicasToLookFor()) {
-      _logger.info("{}:Picking winner time={} size={}", _state, now - _startTimeMs, _commitStateMap.size());
-      StreamPartitionMsgOffset maxOffsetSoFar = null;
-      String winnerSoFar = null;
-      for (Map.Entry<String, StreamPartitionMsgOffset> entry : _commitStateMap.entrySet()) {
-        if (maxOffsetSoFar == null || entry.getValue().compareTo(maxOffsetSoFar) > 0) {
-          maxOffsetSoFar = entry.getValue();
-          winnerSoFar = entry.getKey();
-        }
-      }
-      _winningOffset = maxOffsetSoFar;
-      if (_commitStateMap.get(preferredInstance).compareTo(maxOffsetSoFar) == 0) {
-        winnerSoFar = preferredInstance;
-      }
-      _winner = winnerSoFar;
-      return true;
+  private boolean isWinnerPicked(String reportingInstance, long now, String stopReason) {
+    CommitterSelection selection = _participationPolicy.selectCommitter(reportingInstance, stopReason, _reportedOffsets,
+        numReplicasToLookFor(), now > _maxTimeToPickWinnerMs);
+    if (selection == null) {
+      return false;
     }
-    return false;
+    String winner = selection.instanceId();
+    Preconditions.checkState(_commitStateMap.get(winner) != null, "No reported offset for selected committer: %s",
+        winner);
+    _winner = winner;
+    _winningOffset = selection.offset();
+    _logger.info("{}:Picked committer instance={} offset={} time={} size={}", _state, winner, _winningOffset,
+        now - _startTimeMs, _commitStateMap.size());
+    return true;
   }
 }

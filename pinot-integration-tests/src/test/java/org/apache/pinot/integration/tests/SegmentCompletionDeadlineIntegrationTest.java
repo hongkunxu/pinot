@@ -162,6 +162,8 @@ public class SegmentCompletionDeadlineIntegrationTest extends BaseClusterIntegra
     SegmentCompletionProtocol.Response commitResponse = protocolHandler.segmentConsumed(params(segmentName));
     long commitResponseTimeMs = System.currentTimeMillis();
     assertEquals(commitResponse.getStatus(), ControllerResponseStatus.COMMIT);
+    assertEquals(protocolHandler.extendBuildTime(extendBuildTimeParams(segmentName)).getStatus(),
+        ControllerResponseStatus.FAILED);
     assertEquals(protocolHandler.segmentCommitStart(params(segmentName)).getStatus(),
         ControllerResponseStatus.COMMIT_CONTINUE);
 
