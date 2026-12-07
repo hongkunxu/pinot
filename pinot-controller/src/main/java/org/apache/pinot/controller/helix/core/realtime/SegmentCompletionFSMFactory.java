@@ -26,18 +26,34 @@ import org.apache.pinot.common.utils.LLCSegmentName;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 
+
 public class SegmentCompletionFSMFactory {
   private SegmentCompletionFSMFactory() {
     // Private constructor to prevent instantiation
   }
 
   private static final Logger LOGGER = LoggerFactory.getLogger(SegmentCompletionFSMFactory.class);
-  private static final Map<String, Class<? extends SegmentCompletionFSM>> FSM_CLASS_MAP = new HashMap<>();
+  private static final Map<String, FsmCreator> FSM_CREATORS = new HashMap<>();
 
-  // Static block to register the default FSM and pauseless FSM
   static {
-    register(SegmentCompletionConfig.DEFAULT_FSM_SCHEME, BlockingSegmentCompletionFSM.class);
-    register(SegmentCompletionConfig.DEFAULT_PAUSELESS_FSM_SCHEME, PauselessSegmentCompletionFSM.class);
+    registerDefaultSchemes();
+  }
+
+  static void registerDefaultSchemes() {
+    registerComposition(SegmentCompletionConfig.DEFAULT_FSM_SCHEME, BlockingCommitSequencePolicy.INSTANCE,
+        CommitParticipationPolicy.BY_REPLICA_OFFSET);
+    registerComposition(SegmentCompletionConfig.DEFAULT_PAUSELESS_FSM_SCHEME, PauselessCommitSequencePolicy.INSTANCE,
+        CommitParticipationPolicy.BY_REPLICA_OFFSET);
+  }
+
+  /// Registers a commit sequence and participation policies as a single construction rule.
+  static void registerComposition(String scheme, CommitSequencePolicy sequencePolicy,
+      CommitParticipationPolicy participationPolicy) {
+    Preconditions.checkNotNull(scheme, "Scheme cannot be null");
+    Preconditions.checkNotNull(sequencePolicy, "Commit sequence policy cannot be null");
+    Preconditions.checkNotNull(participationPolicy, "Commit participation policy cannot be null");
+    registerCreator(scheme, (manager, segmentManager, name, metadata) ->
+        new BaseSegmentCompletionFSM(segmentManager, manager, name, metadata, sequencePolicy, participationPolicy));
   }
 
   /// Registers an FSM class with a specific scheme/type.
@@ -47,13 +63,16 @@ public class SegmentCompletionFSMFactory {
   public static void register(String scheme, Class<? extends SegmentCompletionFSM> fsmClass) {
     Preconditions.checkNotNull(scheme, "Scheme cannot be null");
     Preconditions.checkNotNull(fsmClass, "FSM Class cannot be null");
+    registerCreator(scheme, (manager, segmentManager, name, metadata) -> fsmClass.getConstructor(
+        PinotLLCRealtimeSegmentManager.class, SegmentCompletionManager.class, LLCSegmentName.class,
+        SegmentZKMetadata.class).newInstance(segmentManager, manager, name, metadata));
+  }
 
-    Class<? extends SegmentCompletionFSM> previousFsmClass = FSM_CLASS_MAP.put(scheme, fsmClass);
-    if (previousFsmClass != null) {
-      LOGGER.warn("Replacing existing FSM: {} for scheme: {} with: {}",
-          previousFsmClass, scheme, fsmClass);
+  private static void registerCreator(String scheme, FsmCreator creator) {
+    if (FSM_CREATORS.put(scheme, creator) != null) {
+      LOGGER.warn("Replacing existing FSM for scheme: {}", scheme);
     }
-    LOGGER.info("Registered SegmentCompletionFSM class {} for scheme {}", fsmClass, scheme);
+    LOGGER.info("Registered FSM for scheme: {}", scheme);
   }
 
   /// Initializes the factory with configurations.
@@ -88,15 +107,10 @@ public class SegmentCompletionFSMFactory {
       PinotLLCRealtimeSegmentManager segmentManager,
       LLCSegmentName llcSegmentName,
       SegmentZKMetadata segmentMetadata) {
-    Class<? extends SegmentCompletionFSM> fsmClass = FSM_CLASS_MAP.get(scheme);
-    Preconditions.checkState(fsmClass != null, "No FSM registered for scheme: " + scheme);
+    FsmCreator creator = FSM_CREATORS.get(scheme);
+    Preconditions.checkState(creator != null, "No FSM registered for scheme: " + scheme);
     try {
-      return fsmClass.getConstructor(
-          PinotLLCRealtimeSegmentManager.class,
-          SegmentCompletionManager.class,
-          LLCSegmentName.class,
-          SegmentZKMetadata.class
-      ).newInstance(segmentManager, manager, llcSegmentName, segmentMetadata);
+      return creator.create(manager, segmentManager, llcSegmentName, segmentMetadata);
     } catch (Exception e) {
       LOGGER.error("Failed to create FSM instance for scheme {}", scheme, e);
       throw new RuntimeException(e);
@@ -108,11 +122,17 @@ public class SegmentCompletionFSMFactory {
   /// @param factoryType The scheme to check.
   /// @return True if supported, false otherwise.
   public static boolean isFactoryTypeSupported(String factoryType) {
-    return FSM_CLASS_MAP.containsKey(factoryType);
+    return FSM_CREATORS.containsKey(factoryType);
   }
 
-  /// Clears all registered FSM classes.
+  /// Clears all registered FSM construction rules.
   public static void shutdown() {
-    FSM_CLASS_MAP.clear();
+    FSM_CREATORS.clear();
+  }
+
+  @FunctionalInterface
+  private interface FsmCreator {
+    SegmentCompletionFSM create(SegmentCompletionManager manager, PinotLLCRealtimeSegmentManager segmentManager,
+        LLCSegmentName name, SegmentZKMetadata metadata) throws ReflectiveOperationException;
   }
 }
