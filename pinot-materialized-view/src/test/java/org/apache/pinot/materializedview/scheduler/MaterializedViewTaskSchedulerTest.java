@@ -41,6 +41,7 @@ import org.apache.pinot.spi.config.table.TableTaskConfig;
 import org.apache.pinot.spi.config.table.TableType;
 import org.apache.pinot.spi.utils.CommonConstants.MaterializedViewTask;
 import org.apache.pinot.spi.utils.builder.TableConfigBuilder;
+import org.apache.pinot.sql.parsers.CalciteSqlParser;
 import org.apache.zookeeper.data.Stat;
 import org.testng.annotations.Test;
 
@@ -71,7 +72,32 @@ public class MaterializedViewTaskSchedulerTest {
   public void testAppendTimeRangeWithExistingWhere() {
     String sql = "SELECT col1 FROM myTable WHERE col2 = 'foo' GROUP BY col1";
     String result = MaterializedViewTaskScheduler.appendTimeRange(sql, "ts", "100", "200");
-    assertEquals(result, "SELECT col1 FROM myTable WHERE col2 = 'foo' AND ts >= 100 AND ts < 200 GROUP BY col1");
+    assertEquals(result, "SELECT col1 FROM myTable WHERE (col2 = 'foo'\n) AND ts >= 100 AND ts < 200 GROUP BY col1");
+  }
+
+  @Test
+  public void testAppendTimeRangeAppliesToBothOrBranches() {
+    String sql = "SELECT col1 FROM myTable WHERE col1 = 1 OR col2 = 2";
+    String result = MaterializedViewTaskScheduler.appendTimeRange(sql, "ts", "100", "200");
+    String expected = "SELECT col1 FROM myTable WHERE (col1 = 1 OR col2 = 2) AND ts >= 100 AND ts < 200";
+    assertEquals(CalciteSqlParser.compileToPinotQuery(result), CalciteSqlParser.compileToPinotQuery(expected));
+  }
+
+  @Test
+  public void testAppendTimeRangeAfterLineComment() {
+    String sql = "SELECT col1 FROM myTable WHERE col1 = 'ß' OR col2 = 2 -- GROUP BY ignored\nGROUP BY col1 LIMIT 50";
+    String result = MaterializedViewTaskScheduler.appendTimeRange(sql, "ts", "100", "200");
+    String expected = "SELECT col1 FROM myTable WHERE (col1 = 'ß' OR col2 = 2) AND ts >= 100 AND ts < 200 "
+        + "GROUP BY col1 LIMIT 50";
+    assertEquals(CalciteSqlParser.compileToPinotQuery(result), CalciteSqlParser.compileToPinotQuery(expected));
+  }
+
+  @Test
+  public void testAppendTimeRangeWithAdjacentGroupBy() {
+    String sql = "SELECT col1 FROM myTable WHERE (col1 = 1 OR col2 = 2)GROUP BY col1";
+    String result = MaterializedViewTaskScheduler.appendTimeRange(sql, "ts", "100", "200");
+    String expected = "SELECT col1 FROM myTable WHERE (col1 = 1 OR col2 = 2) AND ts >= 100 AND ts < 200 GROUP BY col1";
+    assertEquals(CalciteSqlParser.compileToPinotQuery(result), CalciteSqlParser.compileToPinotQuery(expected));
   }
 
   @Test
@@ -123,14 +149,6 @@ public class MaterializedViewTaskSchedulerTest {
         "quoted identifier was modified: " + result);
     assertTrue(result.contains("WHERE ts >= 100"), "WHERE clause should be inserted: " + result);
   }
-
-  // Line-comment handling intentionally not exhaustively tested:
-  // appending text after a SQL that ends with `-- ...` would land inside the
-  // comment unless a newline is also inserted. The block-comment case below is
-  // safe because /* ... */ has a bounded end. Operators authoring definedSQL
-  // with trailing line comments will see a downstream parse failure (the
-  // verify-re-parse in buildTaskConfig catches it) rather than a silent
-  // injection. Block comments embedded in the middle of the SQL are safe.
 
   @Test
   public void testAppendTimeRangeKeywordAsSubstringOfColumnName() {

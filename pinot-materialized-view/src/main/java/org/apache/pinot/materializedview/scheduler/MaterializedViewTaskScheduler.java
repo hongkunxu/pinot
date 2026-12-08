@@ -19,11 +19,11 @@
 package org.apache.pinot.materializedview.scheduler;
 
 import com.google.common.annotations.VisibleForTesting;
+import com.google.common.base.Ascii;
 import com.google.common.base.Preconditions;
 import java.util.ArrayList;
 import java.util.HashMap;
 import java.util.List;
-import java.util.Locale;
 import java.util.Map;
 import java.util.Optional;
 import java.util.concurrent.atomic.AtomicInteger;
@@ -552,10 +552,8 @@ public class MaterializedViewTaskScheduler {
     return fieldSpec.getFormat();
   }
 
-  /// Appends a time-range WHERE clause to the SQL.  Window values are raw epoch millis since
-  /// both base and MV time columns are TIMESTAMP (enforced by [MaterializedViewAnalyzer]).
-  /// If a WHERE clause already exists, appends with AND; otherwise inserts before GROUP BY /
-  /// ORDER BY / the trailing semicolon.
+  /// Adds a half-open time range using values in the source time column's native format.
+  /// Groups any existing WHERE predicate before combining it with the range using AND.
   ///
   /// Keyword scans (`WHERE`, `FROM`, `GROUP BY`, ...) skip text inside single-quoted
   /// string literals so a column value like `'WHERE me'` cannot fool the splitter
@@ -589,28 +587,33 @@ public class MaterializedViewTaskScheduler {
       trimmed = trimmed.substring(0, trimmed.length() - 1).trim();
     }
 
-    // Use Locale.ROOT — the default locale can change a string's length on
-    // toUpperCase (e.g. de_DE turns 'ß' into "SS", growing length by one), which
-    // would misalign the quoteMask and let user-supplied keywords inside string
-    // literals fool the splitter.
-    String upperSql = trimmed.toUpperCase(Locale.ROOT);
+    // Fold only ASCII keywords so the offsets still address the original SQL.
+    String upperSql = Ascii.toUpperCase(trimmed);
     // Build a parallel mask that marks positions inside single-quoted string literals or
     // double-quoted identifiers, so keyword scans skip over user-controlled text.
     boolean[] quoteMask = buildQuoteMask(trimmed);
     // indexOfKeywordWithBoundary returns the start index of the keyword.
     int whereIdx = indexOfKeywordWithBoundary(upperSql, quoteMask, "WHERE", 0);
+    int insertPos;
+    String prefix;
     if (whereIdx >= 0) {
       int afterWhere = whereIdx + "WHERE".length();
-      int insertPos = findClauseEnd(upperSql, quoteMask, afterWhere);
-      return trimmed.substring(0, insertPos) + " AND " + timeFilter + trimmed.substring(insertPos);
+      insertPos = findClauseEnd(upperSql, quoteMask, afterWhere);
+      String predicate = trimmed.substring(afterWhere, insertPos).strip();
+      // Close the group on a new line so a trailing line comment cannot swallow the time filter.
+      prefix = trimmed.substring(0, afterWhere) + " (" + predicate + "\n) AND ";
+    } else {
+      int fromIdx = indexOfKeywordWithBoundary(upperSql, quoteMask, "FROM", 0);
+      Preconditions.checkState(fromIdx >= 0, "definedSQL is missing a FROM clause: %s", sql);
+      insertPos = findClauseEnd(upperSql, quoteMask, fromIdx + "FROM".length());
+      prefix = trimmed.substring(0, insertPos) + " WHERE ";
     }
 
-    // No WHERE — insert before GROUP BY / ORDER BY / LIMIT / HAVING / end
-    int fromIdx = indexOfKeywordWithBoundary(upperSql, quoteMask, "FROM", 0);
-    Preconditions.checkState(fromIdx >= 0, "definedSQL is missing a FROM clause: %s", sql);
-    int afterFrom = fromIdx + "FROM".length();
-    int insertPos = findClauseEnd(upperSql, quoteMask, afterFrom);
-    return trimmed.substring(0, insertPos) + " WHERE " + timeFilter + trimmed.substring(insertPos);
+    String suffix = trimmed.substring(insertPos);
+    if (!suffix.isEmpty() && !Character.isWhitespace(suffix.charAt(0))) {
+      suffix = " " + suffix;
+    }
+    return prefix + timeFilter + suffix;
   }
 
   private static boolean isNumeric(String value) {
@@ -632,7 +635,7 @@ public class MaterializedViewTaskScheduler {
   /// the text-based [#appendTimeRange] inserts its time predicate after the FIRST `WHERE` and
   /// would attach to the inner query's WHERE rather than the outer query.
   static int countStandaloneSelectKeywords(String sql) {
-    String upper = sql.toUpperCase(Locale.ROOT);
+    String upper = Ascii.toUpperCase(sql);
     boolean[] mask = buildQuoteMask(sql);
     int count = 0;
     int from = 0;
@@ -722,9 +725,7 @@ public class MaterializedViewTaskScheduler {
   /// at `fromIdx`, requiring whitespace boundaries on both sides (or string edge) so
   /// a column or alias containing the keyword as a substring cannot match. Skips any
   /// positions covered by `quoteMask`. Returns the start index of the keyword
-  /// itself, or -1 if not found. Callers that want to insert *before* the keyword (and
-  /// preserve the leading whitespace) should use the returned index minus 1 — except
-  /// when the keyword is at index 0, in which case there is no preceding boundary char.
+  /// itself, or -1 if not found.
   private static int indexOfKeywordWithBoundary(String upperSql, boolean[] quoteMask, String keyword,
       int fromIdx) {
     int idx = fromIdx;
@@ -761,21 +762,16 @@ public class MaterializedViewTaskScheduler {
 
   /// Finds the position immediately before the next major SQL clause keyword (GROUP, ORDER,
   /// HAVING, LIMIT) starting from `fromIdx`, skipping over quoted regions and
-  /// comments. Returns the index of the boundary char preceding the keyword (so a
-  /// substring-split at this position preserves the whitespace), or the end of the string
-  /// if no keyword is found. Match is by whitespace boundary on both sides so a keyword
-  /// preceded by a newline (e.g. after a line comment) is still detected.
+  /// comments. Includes a preceding whitespace character in the suffix when present.
+  /// Keeps adjacent punctuation, such as a closing parenthesis, in the preceding clause.
+  /// Returns the end of the string if there is no following clause.
   private static int findClauseEnd(String upperSql, boolean[] quoteMask, int fromIdx) {
     String[] keywords = {"GROUP", "ORDER", "HAVING", "LIMIT"};
     int minIdx = upperSql.length();
     for (String keyword : keywords) {
       int kw = indexOfKeywordWithBoundary(upperSql, quoteMask, keyword, fromIdx);
-      // Adjust to the boundary char preceding the keyword. The keyword cannot legitimately
-      // appear at index 0 of a trimmed SQL (which starts with SELECT), so kw == 0 is
-      // unreachable here; defend against it just in case.
-      int idx = (kw < 0) ? -1 : (kw == 0 ? 0 : kw - 1);
-      if (idx >= 0 && idx < minIdx) {
-        minIdx = idx;
+      if (kw >= 0 && kw < minIdx) {
+        minIdx = kw > 0 && Character.isWhitespace(upperSql.charAt(kw - 1)) ? kw - 1 : kw;
       }
     }
     return minIdx;
