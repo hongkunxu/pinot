@@ -41,8 +41,10 @@ import org.apache.pinot.common.restlet.resources.TableSegments;
 import org.apache.pinot.common.restlet.resources.TablesList;
 import org.apache.pinot.common.restlet.resources.ValidDocIdsBitmapResponse;
 import org.apache.pinot.common.restlet.resources.ValidDocIdsType;
+import org.apache.pinot.common.utils.LLCSegmentName;
 import org.apache.pinot.common.utils.RoaringBitmapUtils;
 import org.apache.pinot.common.utils.TarCompressionUtils;
+import org.apache.pinot.core.data.manager.realtime.RealtimeTableDataManager;
 import org.apache.pinot.segment.local.data.manager.SegmentDataManager;
 import org.apache.pinot.segment.local.data.manager.TableDataManager;
 import org.apache.pinot.segment.local.indexsegment.immutable.ImmutableSegmentImpl;
@@ -82,11 +84,45 @@ import org.testng.annotations.DataProvider;
 import org.testng.annotations.Test;
 
 import static org.mockito.Mockito.mock;
+import static org.mockito.Mockito.times;
+import static org.mockito.Mockito.verify;
 import static org.mockito.Mockito.when;
 import static org.testng.Assert.*;
 
 
 public class TablesResourceTest extends BaseResourceTest {
+
+  @Test
+  public void testEnsureReplicateConsumerAcknowledgesOnlyTheRequestedGeneration()
+      throws Exception {
+    RealtimeTableDataManager table = mock(RealtimeTableDataManager.class);
+    TableDataManager previous = _tableDataManagerMap.put(REALTIME_TABLE_NAME, table);
+    String segment = new LLCSegmentName(RAW_TABLE_NAME, 0, 0, 1).getSegmentName();
+    String path = "/tables/" + REALTIME_TABLE_NAME + "/segments/" + segment + "/ensureReplicateConsumer";
+    String fence = "incarnation:2";
+    when(table.ensureReplicateConsumer(segment, fence)).thenReturn(true, false);
+    try {
+      try (Response response = _webTarget.path(path).queryParam("expectedFence", fence).request()
+          .post(Entity.text(""))) {
+        assertEquals(response.getStatus(), 200);
+        assertEquals(response.readEntity(String.class), fence);
+      }
+      try (Response response = _webTarget.path(path).queryParam("expectedFence", fence).request()
+          .post(Entity.text(""))) {
+        assertEquals(response.getStatus(), 409);
+      }
+      try (Response response = _webTarget.path(path).request().post(Entity.text(""))) {
+        assertEquals(response.getStatus(), 400);
+      }
+      try (Response response = _webTarget.path("/tables/other_REALTIME/segments/" + segment
+          + "/ensureReplicateConsumer").queryParam("expectedFence", fence).request().post(Entity.text(""))) {
+        assertEquals(response.getStatus(), 400);
+      }
+      verify(table, times(2)).ensureReplicateConsumer(segment, fence);
+    } finally {
+      _tableDataManagerMap.put(REALTIME_TABLE_NAME, previous);
+    }
+  }
 
   @Test
   public void getTables()

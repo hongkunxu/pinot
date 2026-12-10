@@ -1240,7 +1240,7 @@ public class RealtimeSegmentDataManager extends SegmentDataManager {
                 // 3. Updates the IdealState for committing and new consuming segment to ONLINE and CONSUMING
                 // respectively.
                 // Refer to the PR for the new commit protocol: https://github.com/apache/pinot/pull/14741
-                if (PauselessConsumptionUtils.isPauselessEnabled(_tableConfig)) {
+                if (isPauselessConsumption()) {
                   _serverMetrics.setValueOfTableGauge(_clientId, ServerGauge.PAUSELESS_CONSUMPTION_ENABLED, 1);
                   if (!startSegmentCommit()) {
                     // If for any reason commit failed, we don't want to be in COMMITTING state when we hold.
@@ -1340,7 +1340,8 @@ public class RealtimeSegmentDataManager extends SegmentDataManager {
 
   private boolean startSegmentCommit() {
     SegmentCompletionProtocol.Request.Params params = new SegmentCompletionProtocol.Request.Params();
-    params.withSegmentName(_segmentNameStr).withStreamPartitionMsgOffset(_currentOffset.toString())
+    params.withReplicateFence(_segmentZKMetadata.getReplicateFence()).withSegmentName(_segmentNameStr)
+        .withStreamPartitionMsgOffset(_currentOffset.toString())
         .withNumRows(_numRowsIndexed).withInstanceId(_instanceId).withReasonCode(_stopReasonCode);
     if (_isOffHeap) {
       params.withMemoryUsedBytes(_memoryManager.getTotalAllocatedBytes());
@@ -1350,7 +1351,7 @@ public class RealtimeSegmentDataManager extends SegmentDataManager {
     // operations that happen during segmentCommitEnd in non-pauseless mode. Use the segment commit
     // timeout (default 120s) instead of the default request timeout (10s) to avoid premature timeouts
     // under ZK pressure, while staying within the controller FSM's time budget.
-    int commitStartTimeoutMs = PauselessConsumptionUtils.isPauselessEnabled(_tableConfig)
+    int commitStartTimeoutMs = isPauselessConsumption()
         ? (int) SegmentCompletionProtocol.getMaxSegmentCommitTimeMs()
         : CommonConstants.Server.SegmentCompletionProtocol.DEFAULT_OTHER_REQUESTS_TIMEOUT;
     SegmentCompletionProtocol.Response segmentCommitStartResponse =
@@ -1391,7 +1392,8 @@ public class RealtimeSegmentDataManager extends SegmentDataManager {
           buildTimeLeaseMs = BUILD_TIME_LEASE_SECONDS * 1000;
         }
       }
-      _leaseExtender.addSegment(_segmentNameStr, buildTimeLeaseMs, _currentOffset);
+      _leaseExtender.addSegment(_segmentNameStr, buildTimeLeaseMs, _currentOffset,
+          _segmentZKMetadata.getReplicateFence());
       _segmentBuildDescriptor = buildSegmentInternal(true);
     } finally {
       _leaseExtender.removeSegment(_segmentNameStr);
@@ -1406,6 +1408,16 @@ public class RealtimeSegmentDataManager extends SegmentDataManager {
   /// Returns the state of the consumer.
   public ConsumerState getConsumerState() {
     return _state == State.ERROR ? ConsumerState.NOT_CONSUMING : ConsumerState.CONSUMING;
+  }
+
+  /// Returns the immutable ownership identity captured when this mutable segment was constructed.
+  @Nullable
+  public String getReplicateFence() {
+    return _segmentZKMetadata.getReplicateFence();
+  }
+
+  public long getReplicateOwnerGeneration() {
+    return _segmentZKMetadata.getReplicateOwnerGeneration();
   }
 
   /// Returns the timestamp of the last consumed message.
@@ -1682,7 +1694,8 @@ public class RealtimeSegmentDataManager extends SegmentDataManager {
   void notifySegmentBuildFailedWithDeterministicError() {
     SegmentCompletionProtocol.Request.Params params = new SegmentCompletionProtocol.Request.Params();
 
-    params.withSegmentName(_segmentNameStr).withStreamPartitionMsgOffset(_currentOffset.toString())
+    params.withReplicateFence(_segmentZKMetadata.getReplicateFence()).withSegmentName(_segmentNameStr)
+        .withStreamPartitionMsgOffset(_currentOffset.toString())
         .withNumRows(_numRowsIndexed).withInstanceId(_instanceId);
     if (_isOffHeap) {
       params.withMemoryUsedBytes(_memoryManager.getTotalAllocatedBytes());
@@ -1695,7 +1708,8 @@ public class RealtimeSegmentDataManager extends SegmentDataManager {
   SegmentCompletionProtocol.Response commit(String controllerVipUrl) {
     SegmentCompletionProtocol.Request.Params params = new SegmentCompletionProtocol.Request.Params();
 
-    params.withSegmentName(_segmentNameStr).withStreamPartitionMsgOffset(_currentOffset.toString())
+    params.withReplicateFence(_segmentZKMetadata.getReplicateFence()).withSegmentName(_segmentNameStr)
+        .withStreamPartitionMsgOffset(_currentOffset.toString())
         .withNumRows(_numRowsIndexed).withInstanceId(_instanceId).withReasonCode(_stopReasonCode)
         .withBuildTimeMillis(_segmentBuildDescriptor.getBuildTimeMillis())
         .withSegmentSizeBytes(_segmentBuildDescriptor.getSegmentSizeBytes())
@@ -1706,7 +1720,9 @@ public class RealtimeSegmentDataManager extends SegmentDataManager {
 
     SegmentCommitter segmentCommitter;
     try {
-      segmentCommitter = _segmentCommitterFactory.createSegmentCommitter(params, controllerVipUrl);
+      segmentCommitter = _segmentZKMetadata.isReplicateMode()
+          ? _segmentCommitterFactory.createSegmentCommitter(params, controllerVipUrl, isPauselessConsumption())
+          : _segmentCommitterFactory.createSegmentCommitter(params, controllerVipUrl);
     } catch (URISyntaxException e) {
       _segmentLogger.error("Failed to create a segment committer: ", e);
       return SegmentCompletionProtocol.RESP_NOT_SENT;
@@ -1744,7 +1760,7 @@ public class RealtimeSegmentDataManager extends SegmentDataManager {
       return false;
     }
     boolean crcCheckEnabled = committedSegmentZKMetadata != null && committedSegmentZKMetadata.getCrc() >= 0
-        && !PauselessConsumptionUtils.isPauselessEnabled(_tableConfig);
+        && !isPauselessConsumption();
     if (crcCheckEnabled) {
       try {
         if (!isLocalSegmentCrcMatchingZk(committedSegmentZKMetadata)) {
@@ -1861,20 +1877,24 @@ public class RealtimeSegmentDataManager extends SegmentDataManager {
     final Logger _logger;
     final ServerSegmentCompletionProtocolHandler _protocolHandler;
     final String _reason;
+    final String _replicateFence;
 
     private ConsumptionStopIndicator(StreamPartitionMsgOffset offset, String segmentName, String instanceId,
-        ServerSegmentCompletionProtocolHandler protocolHandler, String reason, Logger logger) {
+        ServerSegmentCompletionProtocolHandler protocolHandler, String reason, Logger logger,
+        @Nullable String replicateFence) {
       _offset = offset;
       _segmentName = segmentName;
       _instanceId = instanceId;
       _protocolHandler = protocolHandler;
       _logger = logger;
       _reason = reason;
+      _replicateFence = replicateFence;
     }
 
     SegmentCompletionProtocol.Response postSegmentStoppedConsuming() {
       SegmentCompletionProtocol.Request.Params params = new SegmentCompletionProtocol.Request.Params();
-      params.withStreamPartitionMsgOffset(_offset.toString()).withReason(_reason).withSegmentName(_segmentName)
+      params.withReplicateFence(_replicateFence).withStreamPartitionMsgOffset(_offset.toString())
+          .withReason(_reason).withSegmentName(_segmentName)
           .withInstanceId(_instanceId);
 
       SegmentCompletionProtocol.Response response = _protocolHandler.segmentStoppedConsuming(params);
@@ -1886,7 +1906,7 @@ public class RealtimeSegmentDataManager extends SegmentDataManager {
   // Inform the controller that the server had to stop consuming due to an error.
   protected void postStopConsumedMsg(String reason) {
     ConsumptionStopIndicator indicator = new ConsumptionStopIndicator(_currentOffset,
-        _segmentNameStr, _instanceId, _protocolHandler, reason, _segmentLogger);
+        _segmentNameStr, _instanceId, _protocolHandler, reason, _segmentLogger, _segmentZKMetadata.getReplicateFence());
     do {
       SegmentCompletionProtocol.Response response = postSegmentStoppedConsuming(indicator);
       if (response.getStatus() == SegmentCompletionProtocol.ControllerResponseStatus.PROCESSED) {
@@ -1954,7 +1974,8 @@ public class RealtimeSegmentDataManager extends SegmentDataManager {
     // Post segmentConsumed to current leader.
     // Retry maybe once if leader is not found.
     SegmentCompletionProtocol.Request.Params params = new SegmentCompletionProtocol.Request.Params();
-    params.withStreamPartitionMsgOffset(_currentOffset.toString()).withSegmentName(_segmentNameStr)
+    params.withReplicateFence(_segmentZKMetadata.getReplicateFence())
+        .withStreamPartitionMsgOffset(_currentOffset.toString()).withSegmentName(_segmentNameStr)
         .withReasonCode(_stopReasonCode).withNumRows(_numRowsIndexed).withInstanceId(_instanceId);
     if (_isOffHeap) {
       params.withMemoryUsedBytes(_memoryManager.getTotalAllocatedBytes());
@@ -2128,7 +2149,7 @@ public class RealtimeSegmentDataManager extends SegmentDataManager {
       return false;
     }
     return !revertsUpsertMetadata()
-        && (_partitionDedupMetadataManager == null || PauselessConsumptionUtils.isPauselessEnabled(_tableConfig));
+        && (_partitionDedupMetadataManager == null || isPauselessConsumption());
   }
 
   /// The replace re-points or reverts every key of the consuming segment, so the next one must not run against it.
@@ -2524,6 +2545,11 @@ public class RealtimeSegmentDataManager extends SegmentDataManager {
         });
   }
 
+  private boolean isPauselessConsumption() {
+    return _segmentZKMetadata.isReplicateMode()
+        ? _segmentZKMetadata.isReplicatePauseless() : PauselessConsumptionUtils.isPauselessEnabled(_tableConfig);
+  }
+
   /// Creates a new stream consumer
   private void makeStreamConsumer(String reason) {
     if (_partitionGroupConsumer != null) {
@@ -2531,8 +2557,9 @@ public class RealtimeSegmentDataManager extends SegmentDataManager {
     }
     _segmentLogger.info("Creating new stream consumer for topic partition {} , reason: {}", _clientId, reason);
     try {
-      _partitionGroupConsumer =
-          _streamConsumerFactory.createPartitionGroupConsumer(_clientId, _partitionGroupConsumptionStatus);
+      _partitionGroupConsumer = _segmentZKMetadata.isReplicateMode()
+          ? _streamConsumerFactory.createReplayPartitionGroupConsumer(_clientId, _partitionGroupConsumptionStatus, null)
+          : _streamConsumerFactory.createPartitionGroupConsumer(_clientId, _partitionGroupConsumptionStatus);
       _partitionGroupConsumer.start(_currentOffset);
     } catch (Exception e) {
       _segmentLogger.error("Faced exception while trying to create stream consumer for topic partition {} reason {}",
@@ -2549,8 +2576,10 @@ public class RealtimeSegmentDataManager extends SegmentDataManager {
     _currentOffset = _partitionGroupConsumer.checkpoint(_currentOffset);
     closePartitionGroupConsumer();
     try {
-      _partitionGroupConsumer =
-          _streamConsumerFactory.createPartitionGroupConsumer(_clientId, _partitionGroupConsumptionStatus,
+      _partitionGroupConsumer = _segmentZKMetadata.isReplicateMode()
+          ? _streamConsumerFactory.createReplayPartitionGroupConsumer(_clientId, _partitionGroupConsumptionStatus,
+              CONSUMER_RECREATE_RETRY_POLICY)
+          : _streamConsumerFactory.createPartitionGroupConsumer(_clientId, _partitionGroupConsumptionStatus,
               CONSUMER_RECREATE_RETRY_POLICY);
       _partitionGroupConsumer.start(_currentOffset);
     } catch (Exception e) {

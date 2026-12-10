@@ -592,6 +592,25 @@ public final class TableConfigUtils {
       Preconditions.checkState(indexingConfig == null || MapUtils.isEmpty(indexingConfig.getStreamConfigs()),
           "Should not use indexingConfig#getStreamConfigs if ingestionConfig#StreamIngestionConfig is provided");
       StreamIngestionConfig streamIngestionConfig = ingestionConfig.getStreamIngestionConfig();
+      if (streamIngestionConfig.isReplicateMode()) {
+        Preconditions.checkState(tableConfig.getTableType() == TableType.REALTIME,
+            "replicateMode is only supported for REALTIME tables");
+        Preconditions.checkState(!tableConfig.isUpsertEnabled() && !tableConfig.isDedupEnabled(),
+            "replicateMode currently supports only append-only tables without upsert or dedup");
+        Preconditions.checkState((indexingConfig == null || !indexingConfig.isAggregateMetrics())
+                && CollectionUtils.isEmpty(ingestionConfig.getAggregationConfigs())
+                && CollectionUtils.isEmpty(ingestionConfig.getEnrichmentConfigs()),
+            "replicateMode does not support ingestion aggregation or external enrichment");
+        Preconditions.checkState(!streamIngestionConfig.isDropRecordOnPartitionMismatch(),
+            "replicateMode requires dropRecordOnPartitionMismatch=false");
+        RoutingConfig routingConfig = tableConfig.getRoutingConfig();
+        String instanceSelectorType = routingConfig != null ? routingConfig.getInstanceSelectorType() : null;
+        Preconditions.checkState(
+            !RoutingConfig.STRICT_REPLICA_GROUP_INSTANCE_SELECTOR_TYPE.equalsIgnoreCase(instanceSelectorType)
+                && !RoutingConfig.MULTI_STAGE_REPLICA_GROUP_SELECTOR_TYPE.equalsIgnoreCase(instanceSelectorType),
+            "replicateMode=true does not support routing.instanceSelectorType=%s; use balanced or replicaGroup",
+            instanceSelectorType);
+      }
       List<Map<String, String>> streamConfigMaps = streamIngestionConfig.getStreamConfigMaps();
       Preconditions.checkState(!streamConfigMaps.isEmpty(), "Must have at least 1 stream in REALTIME table");
       // TODO: for multiple stream configs, validate them
@@ -981,6 +1000,9 @@ public final class TableConfigUtils {
     List<Map<String, String>> streamConfigMaps = IngestionConfigUtils.getStreamConfigMaps(tableConfig);
     int numStreamConfigs = streamConfigMaps.size();
     List<StreamConfig> streamConfigs = new ArrayList<>(numStreamConfigs);
+    boolean replicateMode = IngestionConfigUtils.isReplicateModeEnabled(tableConfig);
+    Preconditions.checkState(!replicateMode || numStreamConfigs == 1,
+        "replicateMode requires exactly one Kafka stream");
     for (Map<String, String> streamConfigMap : streamConfigMaps) {
       StreamConfig streamConfig;
       try {
@@ -988,6 +1010,11 @@ public final class TableConfigUtils {
         streamConfig = new StreamConfig(tableConfig.getTableName(), streamConfigMap);
       } catch (Exception e) {
         throw new IllegalStateException("Could not create StreamConfig using the streamConfig map", e);
+      }
+      if (replicateMode) {
+        Preconditions.checkState("kafka".equals(streamConfig.getType()),
+            "replicateMode=true only supports Kafka streams; streamType=%s, topic=%s",
+            streamConfig.getType(), streamConfig.getTopicName());
       }
       validateStreamConfig(streamConfig);
       streamConfigs.add(streamConfig);

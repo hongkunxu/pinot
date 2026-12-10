@@ -25,6 +25,7 @@ import java.nio.file.Files;
 import java.util.List;
 import java.util.Map;
 import java.util.UUID;
+import javax.annotation.Nullable;
 import javax.net.ssl.SSLContext;
 import org.apache.commons.io.FileUtils;
 import org.apache.commons.lang3.tuple.Pair;
@@ -266,6 +267,12 @@ public class ServerSegmentCompletionProtocolHandler {
 
   public void uploadReingestedSegment(String segmentName, String segmentStoreUri, File segmentTarFile)
       throws Exception {
+    uploadReingestedSegment(segmentName, segmentStoreUri, segmentTarFile, null);
+  }
+
+  public void uploadReingestedSegment(String segmentName, String segmentStoreUri, File segmentTarFile,
+      @Nullable String replicateIncarnation)
+      throws Exception {
     String destUriStr = StringUtil.join(File.separator, segmentStoreUri, _rawTableName,
         SegmentCompletionUtils.generateTmpSegmentFileName(segmentName));
     try (PinotFS pinotFS = PinotFSFactory.create(new URI(segmentStoreUri).getScheme())) {
@@ -288,13 +295,17 @@ public class ServerSegmentCompletionProtocolHandler {
           FileUploadDownloadClient.FileUploadType.METADATA.name()));
       headers.add(new BasicHeader(FileUploadDownloadClient.CustomHeaders.DOWNLOAD_URI, destUriStr));
       headers.add(new BasicHeader(FileUploadDownloadClient.CustomHeaders.COPY_SEGMENT_TO_DEEP_STORE, "true"));
+      if (replicateIncarnation != null) {
+        headers.add(new BasicHeader(FileUploadDownloadClient.CustomHeaders.REPLICATE_SEGMENT_INCARNATION,
+            replicateIncarnation));
+      }
 
       // Set table name parameter
       List<NameValuePair> parameters =
           List.of(new BasicNameValuePair(FileUploadDownloadClient.QueryParameters.TABLE_NAME, _rawTableName));
 
       URI reingestedSegmentUploadURI = FileUploadDownloadClient.getReingestedSegmentUploadURI(new URI(controllerUrl));
-      LOGGER.info("Uploading segment metadata to: {} with headers: {}", reingestedSegmentUploadURI, headers);
+      LOGGER.info("Uploading segment metadata to: {}", reingestedSegmentUploadURI);
 
       // Perform the metadata upload
       SimpleHttpResponse response =

@@ -27,6 +27,7 @@ import org.apache.helix.HelixAdmin;
 import org.apache.helix.model.IdealState;
 import org.apache.helix.zookeeper.datamodel.ZNRecord;
 import org.apache.pinot.common.assignment.PartitionAssignmentUtils;
+import org.apache.pinot.common.assignment.ReplicateModeAssignmentUtils;
 import org.apache.pinot.common.metrics.ControllerMetrics;
 import org.apache.pinot.controller.ControllerConf;
 import org.apache.pinot.controller.LeadControllerManager;
@@ -179,6 +180,26 @@ public class StaleInstancesCleanupTaskTest {
 
     verify(_pinotHelixResourceManager, never()).dropInstance(SERVER_IN_USE);
     verify(_pinotHelixResourceManager, never()).dropInstance(serverInPartitionAssignment);
+  }
+
+  @Test
+  public void testReplicateFollowerCandidateIsNotDropped() {
+    IdealState tableIdealState =
+        buildTableIdealState(TABLE_NAME, Map.of(SEGMENT_1, Map.of(SERVER_IN_USE, "CONSUMING")));
+    ReplicateModeAssignmentUtils.setReplicas(tableIdealState, 0, List.of(SERVER_IN_USE, SERVER_NOT_IN_USE));
+    when(_pinotHelixResourceManager.getAllTables()).thenReturn(List.of(TABLE_NAME));
+    when(_pinotHelixResourceManager.getTableIdealState(TABLE_NAME)).thenReturn(tableIdealState);
+    HelixAdmin helixAdmin = mock(HelixAdmin.class);
+    when(_pinotHelixResourceManager.getHelixAdmin()).thenReturn(helixAdmin);
+    when(helixAdmin.getResourceIdealState(CLUSTER_NAME, CommonConstants.Helix.BROKER_RESOURCE_INSTANCE))
+        .thenReturn(buildBrokerIdealState(Map.of()));
+    when(_pinotHelixResourceManager.getAllInstances()).thenReturn(List.of(SERVER_IN_USE, SERVER_NOT_IN_USE));
+    when(_pinotHelixResourceManager.getOnlineInstanceList()).thenReturn(List.of(SERVER_IN_USE));
+    when(_pinotHelixResourceManager.isInstanceOfflineFor(SERVER_NOT_IN_USE, RETENTION_MS)).thenReturn(true);
+
+    _task.runTask(new Properties());
+
+    verify(_pinotHelixResourceManager, never()).dropInstance(SERVER_NOT_IN_USE);
   }
 
   /// Verifies behavior with multiple tables — a server referenced in ANY table's

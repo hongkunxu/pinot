@@ -53,6 +53,7 @@ import org.apache.helix.model.MasterSlaveSMD;
 import org.apache.helix.zookeeper.datamodel.ZNRecord;
 import org.apache.helix.zookeeper.zkclient.exception.ZkBadVersionException;
 import org.apache.pinot.common.assignment.PartitionAssignmentUtils;
+import org.apache.pinot.common.assignment.ReplicateModeAssignmentUtils;
 import org.apache.pinot.common.exception.InvalidConfigException;
 import org.apache.pinot.common.exception.TableNotFoundException;
 import org.apache.pinot.common.lineage.LineageEntryState;
@@ -281,6 +282,22 @@ public class PinotHelixResourceManagerStatelessTest extends ControllerTest {
     idealState.setReplicas("1");
     idealState.setNumPartitions(0);
     PartitionAssignmentUtils.setInstances(idealState, 0, List.of(instanceName));
+    _helixAdmin.addResource(getHelixClusterName(), tableNameWithType, idealState);
+    try {
+      assertFalse(_helixResourceManager.instanceDropSafetyCheck(instanceName).isSafe());
+      assertFalse(_helixResourceManager.dropInstance(instanceName).isSuccessful());
+    } finally {
+      _helixAdmin.dropResource(getHelixClusterName(), tableNameWithType);
+    }
+
+    // A follower candidate must remain protected before it hosts its first completed segment.
+    tableNameWithType = "replicateCandidateTable_REALTIME";
+    idealState = new IdealState(tableNameWithType);
+    idealState.setStateModelDefRef("OnlineOffline");
+    idealState.setRebalanceMode(IdealState.RebalanceMode.CUSTOMIZED);
+    idealState.setReplicas("3");
+    idealState.setNumPartitions(0);
+    ReplicateModeAssignmentUtils.setReplicas(idealState, 0, List.of(instanceName));
     _helixAdmin.addResource(getHelixClusterName(), tableNameWithType, idealState);
     try {
       assertFalse(_helixResourceManager.instanceDropSafetyCheck(instanceName).isSafe());
@@ -2193,6 +2210,79 @@ public class PinotHelixResourceManagerStatelessTest extends ControllerTest {
           .getStatus(), Segment.Realtime.Status.UPLOADED);
     } finally {
       tearDownRemovalTestTable(List.of(segmentToRemove));
+    }
+  }
+
+  @Test
+  public void testReplicateHandoffAndRolloverCannotBothApply() {
+    List<Segment.Realtime.Status> sealedPhases =
+        List.of(Segment.Realtime.Status.COMMITTING, Segment.Realtime.Status.DONE);
+    for (Segment.Realtime.Status sealedPhase : sealedPhases) {
+      for (boolean handoffFirst : List.of(true, false)) {
+        String predecessor = "replicatePredecessor";
+        String successor = "replicateSuccessor";
+        String owner = "Server_old_0";
+        String replacement = "Server_new_0";
+        setUpRemovalTestTable(predecessor, List.of(predecessor));
+        try {
+          Stat metadataVersion = new Stat();
+          String predecessorPath = ZKMetadataProvider.constructPropertyStorePathForSegment(REMOVAL_TEST_TABLE,
+              predecessor);
+          ZNRecord original = _propertyStore.get(predecessorPath, metadataVersion, AccessOption.PERSISTENT);
+          SegmentZKMetadata handoff = new SegmentZKMetadata(new ZNRecord(original));
+          handoff.setReplicateOwnerGeneration(2);
+          SegmentZKMetadata sealed = new SegmentZKMetadata(new ZNRecord(original));
+          sealed.setReplicateOwnerGeneration(1);
+          sealed.setStatus(sealedPhase);
+          sealed.setEndOffset("100");
+          SegmentZKMetadata initialSuccessor = new SegmentZKMetadata(successor);
+          initialSuccessor.setStatus(Segment.Realtime.Status.IN_PROGRESS);
+          initialSuccessor.setStartOffset("100");
+
+          Stat idealStateVersion = new Stat();
+          IdealState handoffAssignment = _helixResourceManager.readRealtimeIdealState(REMOVAL_TEST_TABLE,
+              idealStateVersion);
+          IdealState rolloverAssignment = new IdealState(new ZNRecord(handoffAssignment.getRecord()));
+          handoffAssignment.setInstanceStateMap(predecessor,
+              Map.of(replacement, Helix.StateModel.SegmentStateModel.CONSUMING));
+          rolloverAssignment.setInstanceStateMap(predecessor, Map.of(owner, Helix.StateModel.SegmentStateModel.ONLINE));
+          rolloverAssignment.setInstanceStateMap(successor,
+              Map.of(owner, Helix.StateModel.SegmentStateModel.CONSUMING));
+          int metadata = metadataVersion.getVersion();
+          int assignment = idealStateVersion.getVersion();
+          if (handoffFirst) {
+            assertTrue(_helixResourceManager.updateRealtimeSegmentAndIdealState(REMOVAL_TEST_TABLE, handoff,
+                metadata, handoffAssignment, assignment, null));
+            assertFalse(_helixResourceManager.updateRealtimeSegmentAndIdealState(REMOVAL_TEST_TABLE, sealed,
+                metadata, rolloverAssignment, assignment, initialSuccessor));
+          } else {
+            assertTrue(_helixResourceManager.updateRealtimeSegmentAndIdealState(REMOVAL_TEST_TABLE, sealed,
+                metadata, rolloverAssignment, assignment, initialSuccessor));
+            assertFalse(_helixResourceManager.updateRealtimeSegmentAndIdealState(REMOVAL_TEST_TABLE, handoff,
+                metadata, handoffAssignment, assignment, null));
+          }
+          SegmentZKMetadata actual = ZKMetadataProvider.getSegmentZKMetadata(_propertyStore, REMOVAL_TEST_TABLE,
+              predecessor);
+          SegmentZKMetadata actualSuccessor = ZKMetadataProvider.getSegmentZKMetadata(_propertyStore,
+              REMOVAL_TEST_TABLE, successor);
+          IdealState actualAssignment = _helixResourceManager.getTableIdealState(REMOVAL_TEST_TABLE);
+          assertEquals(actual.getReplicateOwnerGeneration(), handoffFirst ? 2L : 1L);
+          if (handoffFirst) {
+            assertEquals(actual.getStatus(), Segment.Realtime.Status.IN_PROGRESS);
+            assertNull(actualSuccessor);
+            assertNull(actualAssignment.getInstanceStateMap(successor));
+            assertEquals(actualAssignment.getInstanceStateMap(predecessor), handoffAssignment.getInstanceStateMap(
+                predecessor));
+          } else {
+            assertEquals(actual.getStatus(), sealedPhase);
+            assertEquals(actualSuccessor.getStartOffset(), actual.getEndOffset());
+            assertEquals(actualAssignment.getInstanceStateMap(successor), rolloverAssignment.getInstanceStateMap(
+                successor));
+          }
+        } finally {
+          tearDownRemovalTestTable(List.of(predecessor, successor));
+        }
+      }
     }
   }
 

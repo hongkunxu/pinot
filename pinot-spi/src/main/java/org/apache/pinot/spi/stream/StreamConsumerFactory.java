@@ -19,6 +19,7 @@
 package org.apache.pinot.spi.stream;
 
 import java.util.concurrent.atomic.AtomicInteger;
+import javax.annotation.Nullable;
 import org.apache.pinot.spi.utils.retry.RetryPolicy;
 
 
@@ -39,6 +40,11 @@ public abstract class StreamConsumerFactory {
   /// @param partition the partition id of the partition for which this metadata provider is being created
   /// @return
   public abstract StreamMetadataProvider createPartitionMetadataProvider(String clientId, int partition);
+
+  /// Creates a metadata provider for strict replay preflight. Kafka disables topic auto-creation on this path.
+  public StreamMetadataProvider createReplayPartitionMetadataProvider(String clientId, int streamPartitionId) {
+    return createPartitionMetadataProvider(clientId, streamPartitionId);
+  }
 
   /// Creates a metadata provider which provides stream specific metadata
   /// @param clientId a client id to identify the creator of this consumer
@@ -69,6 +75,12 @@ public abstract class StreamConsumerFactory {
   public PartitionGroupConsumer createPartitionGroupConsumer(String clientId,
       PartitionGroupConsumptionStatus partitionGroupConsumptionStatus, RetryPolicy retryPolicy) {
     return createPartitionGroupConsumer(clientId, partitionGroupConsumptionStatus);
+  }
+
+  /// Creates a consumer that fails on an invalid input offset instead of resetting it.
+  public PartitionGroupConsumer createReplayPartitionGroupConsumer(String clientId,
+      PartitionGroupConsumptionStatus partitionGroupConsumptionStatus, @Nullable RetryPolicy retryPolicy) {
+    throw new PermanentConsumerException("Strict stream replay is not supported");
   }
 
   public static String getUniqueClientId(String prefix) {

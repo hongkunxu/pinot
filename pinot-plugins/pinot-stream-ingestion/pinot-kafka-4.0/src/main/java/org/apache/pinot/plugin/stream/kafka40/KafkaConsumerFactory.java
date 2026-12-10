@@ -18,6 +18,7 @@
  */
 package org.apache.pinot.plugin.stream.kafka40;
 
+import javax.annotation.Nullable;
 import org.apache.pinot.plugin.stream.kafka.KafkaConfigBackwardCompatibleUtils;
 import org.apache.pinot.spi.stream.PartitionGroupConsumer;
 import org.apache.pinot.spi.stream.PartitionGroupConsumptionStatus;
@@ -38,6 +39,11 @@ public class KafkaConsumerFactory extends StreamConsumerFactory {
   @Override
   public StreamMetadataProvider createPartitionMetadataProvider(String clientId, int partition) {
     return new KafkaStreamMetadataProvider(clientId, _streamConfig, partition);
+  }
+
+  @Override
+  public StreamMetadataProvider createReplayPartitionMetadataProvider(String clientId, int streamPartitionId) {
+    return new KafkaStreamMetadataProvider(clientId, _streamConfig, streamPartitionId, true);
   }
 
   @Override
@@ -66,5 +72,12 @@ public class KafkaConsumerFactory extends StreamConsumerFactory {
       PartitionGroupConsumptionStatus partitionGroupConsumptionStatus, RetryPolicy retryPolicy) {
     return new KafkaPartitionLevelConsumer(clientId, _streamConfig,
         partitionGroupConsumptionStatus.getStreamPartitionGroupId(), retryPolicy);
+  }
+
+  @Override
+  public PartitionGroupConsumer createReplayPartitionGroupConsumer(String clientId,
+      PartitionGroupConsumptionStatus partitionGroupConsumptionStatus, @Nullable RetryPolicy retryPolicy) {
+    return new KafkaPartitionLevelConsumer(clientId, _streamConfig,
+        partitionGroupConsumptionStatus.getStreamPartitionGroupId(), retryPolicy, true);
   }
 }

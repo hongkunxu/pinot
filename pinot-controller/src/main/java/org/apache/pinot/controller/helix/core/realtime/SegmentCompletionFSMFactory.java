@@ -21,6 +21,7 @@ package org.apache.pinot.controller.helix.core.realtime;
 import com.google.common.base.Preconditions;
 import java.util.HashMap;
 import java.util.Map;
+import javax.annotation.Nullable;
 import org.apache.pinot.common.metadata.segment.SegmentZKMetadata;
 import org.apache.pinot.common.utils.LLCSegmentName;
 import org.slf4j.Logger;
@@ -33,26 +34,44 @@ public class SegmentCompletionFSMFactory {
   }
 
   private static final Logger LOGGER = LoggerFactory.getLogger(SegmentCompletionFSMFactory.class);
-  private static final Map<String, FsmCreator> FSM_CREATORS = new HashMap<>();
+  private static final Map<SchemeKey, FsmCreator> BUILT_IN_CREATORS = new HashMap<>();
+  private static final Map<SchemeKey, FsmCreator> CUSTOM_CREATORS = new HashMap<>();
 
   static {
-    registerDefaultSchemes();
+    registerBuiltInSchemes();
   }
 
-  static void registerDefaultSchemes() {
-    registerComposition(SegmentCompletionConfig.DEFAULT_FSM_SCHEME, BlockingCommitSequencePolicy.INSTANCE,
-        CommitParticipationPolicy.BY_REPLICA_OFFSET);
-    registerComposition(SegmentCompletionConfig.DEFAULT_PAUSELESS_FSM_SCHEME, PauselessCommitSequencePolicy.INSTANCE,
-        CommitParticipationPolicy.BY_REPLICA_OFFSET);
+  static void registerBuiltInSchemes() {
+    registerComposition(SegmentCompletionConfig.BLOCKING_FSM_SCHEME, ParticipationMode.NATIVE,
+        BlockingCommitSequencePolicy.INSTANCE, CommitParticipationPolicy.BY_REPLICA_OFFSET);
+    registerComposition(SegmentCompletionConfig.BLOCKING_FSM_SCHEME, ParticipationMode.REPLICATE,
+        BlockingCommitSequencePolicy.INSTANCE, ReplicateCommitParticipationPolicy.INSTANCE);
+    registerComposition(SegmentCompletionConfig.PAUSELESS_FSM_SCHEME, ParticipationMode.NATIVE,
+        PauselessCommitSequencePolicy.INSTANCE, CommitParticipationPolicy.BY_REPLICA_OFFSET);
+    registerComposition(SegmentCompletionConfig.PAUSELESS_FSM_SCHEME, ParticipationMode.REPLICATE,
+        PauselessCommitSequencePolicy.INSTANCE, ReplicateCommitParticipationPolicy.INSTANCE);
   }
 
-  /// Registers a commit sequence and participation policies as a single construction rule.
-  static void registerComposition(String scheme, CommitSequencePolicy sequencePolicy,
-      CommitParticipationPolicy participationPolicy) {
-    Preconditions.checkNotNull(scheme, "Scheme cannot be null");
+  private static SchemeKey parseScheme(String scheme) {
+    return switch (scheme) {
+      case SegmentCompletionConfig.DEFAULT_FSM_SCHEME ->
+          new SchemeKey(SegmentCompletionConfig.BLOCKING_FSM_SCHEME, null);
+      case SegmentCompletionConfig.BLOCKING_REPLICATE_FSM_SCHEME ->
+          new SchemeKey(SegmentCompletionConfig.BLOCKING_FSM_SCHEME, ParticipationMode.REPLICATE);
+      case SegmentCompletionConfig.PAUSELESS_REPLICATE_FSM_SCHEME ->
+          new SchemeKey(SegmentCompletionConfig.PAUSELESS_FSM_SCHEME, ParticipationMode.REPLICATE);
+      default -> new SchemeKey(scheme, null);
+    };
+  }
+
+  /// Registers a fixed combination of commit sequence and participation policies.
+  static void registerComposition(String commitSequence, ParticipationMode mode,
+      CommitSequencePolicy sequencePolicy, CommitParticipationPolicy participationPolicy) {
+    Preconditions.checkNotNull(commitSequence, "Commit sequence cannot be null");
+    Preconditions.checkNotNull(mode, "Participation mode cannot be null");
     Preconditions.checkNotNull(sequencePolicy, "Commit sequence policy cannot be null");
     Preconditions.checkNotNull(participationPolicy, "Commit participation policy cannot be null");
-    registerCreator(scheme, (manager, segmentManager, name, metadata) ->
+    registerCreator(BUILT_IN_CREATORS, new SchemeKey(commitSequence, mode), (manager, segmentManager, name, metadata) ->
         new BaseSegmentCompletionFSM(segmentManager, manager, name, metadata, sequencePolicy, participationPolicy));
   }
 
@@ -63,13 +82,13 @@ public class SegmentCompletionFSMFactory {
   public static void register(String scheme, Class<? extends SegmentCompletionFSM> fsmClass) {
     Preconditions.checkNotNull(scheme, "Scheme cannot be null");
     Preconditions.checkNotNull(fsmClass, "FSM Class cannot be null");
-    registerCreator(scheme, (manager, segmentManager, name, metadata) -> fsmClass.getConstructor(
-        PinotLLCRealtimeSegmentManager.class, SegmentCompletionManager.class, LLCSegmentName.class,
-        SegmentZKMetadata.class).newInstance(segmentManager, manager, name, metadata));
+    registerCreator(CUSTOM_CREATORS, parseScheme(scheme), (manager, segmentManager, name, metadata) ->
+        fsmClass.getConstructor(PinotLLCRealtimeSegmentManager.class, SegmentCompletionManager.class,
+            LLCSegmentName.class, SegmentZKMetadata.class).newInstance(segmentManager, manager, name, metadata));
   }
 
-  private static void registerCreator(String scheme, FsmCreator creator) {
-    if (FSM_CREATORS.put(scheme, creator) != null) {
+  private static void registerCreator(Map<SchemeKey, FsmCreator> creators, SchemeKey scheme, FsmCreator creator) {
+    if (creators.put(scheme, creator) != null) {
       LOGGER.warn("Replacing existing FSM for scheme: {}", scheme);
     }
     LOGGER.info("Registered FSM for scheme: {}", scheme);
@@ -82,6 +101,10 @@ public class SegmentCompletionFSMFactory {
     Map<String, String> schemesConfig = fsmFactoryConfig.getFsmSchemes();
     for (Map.Entry<String, String> entry : schemesConfig.entrySet()) {
       String scheme = entry.getKey();
+      if (SegmentCompletionConfig.DEFAULT_FSM_SCHEME.equals(scheme)
+          && schemesConfig.containsKey(SegmentCompletionConfig.BLOCKING_FSM_SCHEME)) {
+        continue;
+      }
       String className = entry.getValue();
       try {
         LOGGER.info("Initializing SegmentCompletionFSM for scheme {}, classname {}", scheme, className);
@@ -94,9 +117,10 @@ public class SegmentCompletionFSMFactory {
     }
   }
 
-  /// Creates an FSM instance based on the scheme/type.
+  /// Creates an FSM for the given scheme. A base scheme selects its replicate variant for replicate segments.
+  /// A custom base registration is used for both modes unless the replicate variant has its own registration.
   ///
-  /// @param scheme The scheme or type key.
+  /// @param scheme The base scheme or a specific registered variant.
   /// @param manager The SegmentCompletionManager instance.
   /// @param segmentManager The PinotLLCRealtimeSegmentManager instance.
   /// @param llcSegmentName The segment name.
@@ -107,14 +131,33 @@ public class SegmentCompletionFSMFactory {
       PinotLLCRealtimeSegmentManager segmentManager,
       LLCSegmentName llcSegmentName,
       SegmentZKMetadata segmentMetadata) {
-    FsmCreator creator = FSM_CREATORS.get(scheme);
+    Preconditions.checkState(scheme != null, "No FSM registered for scheme: null");
+    SchemeKey requested = parseScheme(scheme);
+    SchemeKey selected = selectScheme(requested, segmentMetadata);
+    // The fenced protocol requires the built-in sequence to commit ownership and assignment atomically.
+    FsmCreator creator = segmentMetadata.getReplicateFence() != null
+        ? BUILT_IN_CREATORS.get(selected) : CUSTOM_CREATORS.get(selected);
+    if (creator == null) {
+      creator = CUSTOM_CREATORS.get(requested);
+    }
+    if (creator == null) {
+      creator = BUILT_IN_CREATORS.get(selected);
+    }
     Preconditions.checkState(creator != null, "No FSM registered for scheme: " + scheme);
     try {
       return creator.create(manager, segmentManager, llcSegmentName, segmentMetadata);
     } catch (Exception e) {
-      LOGGER.error("Failed to create FSM instance for scheme {}", scheme, e);
+      LOGGER.error("Failed to create FSM instance for scheme {}", selected, e);
       throw new RuntimeException(e);
     }
+  }
+
+  private static SchemeKey selectScheme(SchemeKey requested, SegmentZKMetadata metadata) {
+    if (requested.participationMode() != null) {
+      return requested;
+    }
+    ParticipationMode mode = metadata.isReplicateMode() ? ParticipationMode.REPLICATE : ParticipationMode.NATIVE;
+    return new SchemeKey(requested.commitSequence(), mode);
   }
 
   /// Checks if a scheme is supported.
@@ -122,12 +165,31 @@ public class SegmentCompletionFSMFactory {
   /// @param factoryType The scheme to check.
   /// @return True if supported, false otherwise.
   public static boolean isFactoryTypeSupported(String factoryType) {
-    return FSM_CREATORS.containsKey(factoryType);
+    if (factoryType == null) {
+      return false;
+    }
+    SchemeKey key = parseScheme(factoryType);
+    return isRegistered(key) || (key.participationMode() == null
+        && (isRegistered(new SchemeKey(key.commitSequence(), ParticipationMode.NATIVE))
+            || isRegistered(new SchemeKey(key.commitSequence(), ParticipationMode.REPLICATE))));
+  }
+
+  private static boolean isRegistered(SchemeKey key) {
+    return BUILT_IN_CREATORS.containsKey(key) || CUSTOM_CREATORS.containsKey(key);
   }
 
   /// Clears all registered FSM construction rules.
   public static void shutdown() {
-    FSM_CREATORS.clear();
+    BUILT_IN_CREATORS.clear();
+    CUSTOM_CREATORS.clear();
+  }
+
+  enum ParticipationMode {
+    NATIVE, REPLICATE
+  }
+
+  /// Registration key. A null mode represents a custom base scheme shared by both participation modes.
+  private record SchemeKey(String commitSequence, @Nullable ParticipationMode participationMode) {
   }
 
   @FunctionalInterface

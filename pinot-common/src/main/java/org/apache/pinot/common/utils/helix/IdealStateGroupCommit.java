@@ -242,23 +242,8 @@ public class IdealStateGroupCommit {
           // If there are changes to apply, apply them
           if (updatedIdealState != null && !idealState.equals(updatedIdealState)) {
             // Disable batch message mode if set
-            if (updatedIdealState.getBatchMessageMode()) {
-              LOGGER.warn("Disabling batch message mode for resource: {}", resourceName);
-              updatedIdealState.setBatchMessageMode(false);
-            }
-
-            // Update number of partitions
+            boolean enableCompression = prepareForWrite(updatedIdealState);
             ZNRecord updatedZNRecord = updatedIdealState.getRecord();
-            int numPartitions = updatedZNRecord.getMapFields().size();
-            updatedIdealState.setNumPartitions(numPartitions);
-
-            // If the ideal state is large enough, enable compression
-            boolean enableCompression = shouldCompress(updatedIdealState);
-            if (enableCompression) {
-              updatedZNRecord.setBooleanField(ENABLE_COMPRESSIONS_KEY, true);
-            } else {
-              updatedZNRecord.getSimpleFields().remove(ENABLE_COMPRESSIONS_KEY);
-            }
 
             // Check version and set ideal state
             try {
@@ -289,31 +274,6 @@ public class IdealStateGroupCommit {
             return true;
           }
         }
-
-        private boolean shouldCompress(IdealState is) {
-          if (is.getNumPartitions() > NUM_PARTITIONS_THRESHOLD_TO_ENABLE_COMPRESSION) {
-            return true;
-          }
-
-          // Find the number of characters in one partition in idealstate, and extrapolate
-          // to estimate the number of characters.
-          // We could serialize the znode to determine the exact size, but that would mean serializing every
-          // idealstate znode twice. We avoid some extra GC by estimating the size instead. Such estimations
-          // should be good for most installations that have similar segment and instance names.
-          Iterator<String> it = is.getPartitionSet().iterator();
-          if (it.hasNext()) {
-            String partitionName = it.next();
-            int numChars = partitionName.length();
-            Map<String, String> stateMap = is.getInstanceStateMap(partitionName);
-            for (Map.Entry<String, String> entry : stateMap.entrySet()) {
-              numChars += entry.getKey().length();
-              numChars += entry.getValue().length();
-            }
-            numChars *= is.getNumPartitions();
-            return _minNumCharsInISToTurnOnCompression > 0 && numChars > _minNumCharsInISToTurnOnCompression;
-          }
-          return false;
-        }
       });
       if (controllerMetrics != null) {
         controllerMetrics.addMeteredValue(resourceName, ControllerMeter.IDEAL_STATE_UPDATE_RETRY, retries);
@@ -328,5 +288,47 @@ public class IdealStateGroupCommit {
       }
       throw new RuntimeException("Caught exception while updating ideal state for resource: " + resourceName, e);
     }
+  }
+
+  /// Applies the realtime assignment writer's partition count and compression settings before a versioned write.
+  public static boolean prepareForWrite(IdealState idealState) {
+    if (idealState.getBatchMessageMode()) {
+      LOGGER.warn("Disabling batch message mode for resource: {}", idealState.getResourceName());
+      idealState.setBatchMessageMode(false);
+    }
+    ZNRecord record = idealState.getRecord();
+    idealState.setNumPartitions(record.getMapFields().size());
+    boolean enableCompression = shouldCompress(idealState);
+    if (enableCompression) {
+      record.setBooleanField(ENABLE_COMPRESSIONS_KEY, true);
+    } else {
+      record.getSimpleFields().remove(ENABLE_COMPRESSIONS_KEY);
+    }
+    return enableCompression;
+  }
+
+  private static boolean shouldCompress(IdealState is) {
+    if (is.getNumPartitions() > NUM_PARTITIONS_THRESHOLD_TO_ENABLE_COMPRESSION) {
+      return true;
+    }
+
+    // Find the number of characters in one partition in idealstate, and extrapolate
+    // to estimate the number of characters.
+    // We could serialize the znode to determine the exact size, but that would mean serializing every
+    // idealstate znode twice. We avoid some extra GC by estimating the size instead. Such estimations
+    // should be good for most installations that have similar segment and instance names.
+    Iterator<String> it = is.getPartitionSet().iterator();
+    if (it.hasNext()) {
+      String partitionName = it.next();
+      int numChars = partitionName.length();
+      Map<String, String> stateMap = is.getInstanceStateMap(partitionName);
+      for (Map.Entry<String, String> entry : stateMap.entrySet()) {
+        numChars += entry.getKey().length();
+        numChars += entry.getValue().length();
+      }
+      numChars *= is.getNumPartitions();
+      return _minNumCharsInISToTurnOnCompression > 0 && numChars > _minNumCharsInISToTurnOnCompression;
+    }
+    return false;
   }
 }

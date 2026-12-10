@@ -40,6 +40,7 @@ import java.util.Set;
 import java.util.TimeZone;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.TimeUnit;
+import java.util.concurrent.atomic.AtomicBoolean;
 import javax.annotation.Nullable;
 import org.apache.commons.io.FileUtils;
 import org.apache.commons.lang3.StringUtils;
@@ -49,9 +50,12 @@ import org.apache.helix.model.ExternalView;
 import org.apache.helix.model.IdealState;
 import org.apache.helix.store.zk.ZkHelixPropertyStore;
 import org.apache.helix.zookeeper.datamodel.ZNRecord;
+import org.apache.pinot.common.metadata.segment.SegmentZKMetadata;
+import org.apache.pinot.common.utils.LLCSegmentName;
 import org.apache.pinot.common.utils.TarCompressionUtils;
 import org.apache.pinot.controller.LeadControllerManager;
 import org.apache.pinot.controller.helix.core.SegmentDeletionManager;
+import org.apache.pinot.controller.util.SegmentArtifactUtils;
 import org.apache.pinot.spi.config.table.SegmentsValidationAndRetentionConfig;
 import org.apache.pinot.spi.config.table.TableConfig;
 import org.apache.pinot.spi.env.PinotConfiguration;
@@ -61,6 +65,7 @@ import org.apache.pinot.spi.filesystem.PinotFS;
 import org.apache.pinot.spi.filesystem.PinotFSFactory;
 import org.apache.pinot.spi.ingestion.batch.spec.Constants;
 import org.apache.pinot.spi.utils.CommonConstants;
+import org.apache.pinot.spi.utils.CommonConstants.Segment.Realtime.Status;
 import org.apache.pinot.util.TestUtils;
 import org.joda.time.DateTime;
 import org.mockito.invocation.InvocationOnMock;
@@ -69,12 +74,15 @@ import org.testng.Assert;
 import org.testng.annotations.DataProvider;
 import org.testng.annotations.Test;
 
+import static org.apache.pinot.common.metadata.ZKMetadataProvider.constructPropertyStorePathForResource;
 import static org.apache.pinot.common.metadata.ZKMetadataProvider.constructPropertyStorePathForSegment;
 import static org.mockito.ArgumentMatchers.anyInt;
 import static org.mockito.ArgumentMatchers.anyList;
 import static org.mockito.ArgumentMatchers.anyString;
 import static org.mockito.Mockito.mock;
 import static org.mockito.Mockito.when;
+import static org.testng.Assert.assertFalse;
+import static org.testng.Assert.assertTrue;
 
 
 public class SegmentDeletionManagerTest {
@@ -97,6 +105,118 @@ public class SegmentDeletionManagerTest {
 
   private static final String METADATA_TAR_GZ_EXT = Constants.METADATA_TAR_GZ_FILE_EXT;
   private static final String METADATA_ROOT = SegmentDeletionManager.DELETED_SEGMENTS_METADATA;
+
+  @Test
+  public void testImmutableArtifactAndSidecarRemainWhileSameTableAliasReferencesThem() throws Exception {
+    File dataDir = Files.createTempDirectory("pinot-artifact-deletion").toFile();
+    String table = TABLE_NAME + "_REALTIME";
+    String alias = "otherSegment";
+    String artifact = SegmentArtifactUtils.getArtifactFileName(
+        SegmentArtifactUtils.createAttemptUri(new File(dataDir, "logicalSegment").toURI(), false));
+    File tableDir = createLiveSegment(dataDir, artifact, true, true);
+    File data = new File(tableDir, artifact);
+    File sidecar = new File(tableDir, artifact + METADATA_TAR_GZ_EXT);
+    SegmentZKMetadata referencing = new SegmentZKMetadata(alias);
+    referencing.setDownloadUrl(data.toURI().toString());
+    ZkHelixPropertyStore<ZNRecord> store = makePropertyStore();
+    when(store.getChildNames(constructPropertyStorePathForResource(table), AccessOption.PERSISTENT))
+        .thenReturn(List.of(alias), List.of());
+    when(store.getChildNames(constructPropertyStorePathForResource(TABLE_NAME + "_OFFLINE"), AccessOption.PERSISTENT))
+        .thenReturn(List.of());
+    when(store.get(List.of(constructPropertyStorePathForSegment(table, alias)), null, AccessOption.PERSISTENT, true))
+        .thenReturn(List.of(referencing.toZNRecord()));
+    SegmentDeletionManager manager =
+        new SegmentDeletionManager(dataDir.toURI().toString(), makeHelixAdmin(), CLUSTER_NAME, store, 0);
+    try {
+      List<String> orphanCandidates = List.of(artifact, artifact + ".metadata");
+      manager.removeSegmentsFromStoreInBatch(table, orphanCandidates, 0L);
+      assertTrue(data.exists());
+      assertTrue(sidecar.exists());
+
+      manager.removeSegmentsFromStoreInBatch(table, orphanCandidates, 0L);
+      assertFalse(data.exists());
+      assertFalse(sidecar.exists());
+    } finally {
+      manager.stop();
+      FileUtils.deleteDirectory(dataDir);
+    }
+  }
+
+  @Test
+  public void testTableDropRemovesArtifactOnlyAfterItsLastTypedTableReference() throws Exception {
+    File dataDir = Files.createTempDirectory("pinot-artifact-table-drop").toFile();
+    String realtimeTable = TABLE_NAME + "_REALTIME";
+    String offlineTable = TABLE_NAME + "_OFFLINE";
+    String segment = new LLCSegmentName(TABLE_NAME, 0, 0, 1_000L).getSegmentName();
+    String conventional = "legacySegment";
+    String alias = "offlineAlias";
+    String artifact = SegmentArtifactUtils.getArtifactFileName(
+        SegmentArtifactUtils.createAttemptUri(new File(dataDir, segment).toURI(), false));
+    File tableDir = createLiveSegment(dataDir, artifact, true, true);
+    createLiveSegment(dataDir, conventional, true, false);
+    File data = new File(tableDir, artifact);
+    File sidecar = new File(tableDir, artifact + METADATA_TAR_GZ_EXT);
+    SegmentZKMetadata canonical = new SegmentZKMetadata(segment);
+    canonical.setStatus(Status.DONE);
+    canonical.setReplicateMode(true);
+    canonical.setDownloadUrl(data.toURI().toString());
+    SegmentZKMetadata referencing = new SegmentZKMetadata(alias);
+    referencing.setDownloadUrl(canonical.getDownloadUrl());
+
+    ZkHelixPropertyStore<ZNRecord> store = makePropertyStore();
+    AtomicBoolean realtimePresent = new AtomicBoolean(true);
+    AtomicBoolean offlinePresent = new AtomicBoolean(false);
+    AtomicBoolean allowRealtimeRemoval = new AtomicBoolean(false);
+    String realtimePath = constructPropertyStorePathForResource(realtimeTable);
+    String offlinePath = constructPropertyStorePathForResource(offlineTable);
+    when(store.getChildNames(realtimePath, AccessOption.PERSISTENT))
+        .thenAnswer(invocation -> realtimePresent.get() ? List.of(segment, conventional) : List.of());
+    when(store.getChildNames(offlinePath, AccessOption.PERSISTENT))
+        .thenAnswer(invocation -> offlinePresent.get() ? List.of(alias) : List.of());
+    List<String> realtimeSegments = List.of(constructPropertyStorePathForSegment(realtimeTable, segment),
+        constructPropertyStorePathForSegment(realtimeTable, conventional));
+    when(store.get(realtimeSegments, null, AccessOption.PERSISTENT, true))
+        .thenReturn(List.of(canonical.toZNRecord(), new ZNRecord(conventional)));
+    when(store.get(List.of(constructPropertyStorePathForSegment(offlineTable, alias)), null,
+        AccessOption.PERSISTENT, true)).thenReturn(List.of(referencing.toZNRecord()));
+    when(store.remove(realtimePath, AccessOption.PERSISTENT)).thenAnswer(invocation -> {
+      assertFalse(new File(tableDir, conventional).exists());
+      assertTrue(data.exists());
+      assertTrue(sidecar.exists());
+      boolean removed = allowRealtimeRemoval.get();
+      realtimePresent.set(!removed);
+      return removed;
+    });
+    when(store.remove(offlinePath, AccessOption.PERSISTENT)).thenAnswer(invocation -> {
+      assertTrue(data.exists());
+      assertTrue(sidecar.exists());
+      offlinePresent.set(false);
+      return true;
+    });
+    SegmentDeletionManager manager =
+        new SegmentDeletionManager(dataDir.toURI().toString(), makeHelixAdmin(), CLUSTER_NAME, store, 0);
+    try {
+      manager.removeSegmentsForTableDrop(realtimeTable, List.of(segment, conventional), 0L);
+      assertTrue(realtimePresent.get());
+      assertTrue(data.exists());
+      assertTrue(sidecar.exists());
+
+      offlinePresent.set(true);
+      allowRealtimeRemoval.set(true);
+      manager.removeSegmentsForTableDrop(realtimeTable, List.of(segment, conventional), 0L);
+      assertFalse(realtimePresent.get());
+      assertTrue(data.exists());
+      assertTrue(sidecar.exists());
+
+      manager.removeSegmentsForTableDrop(offlineTable, List.of(alias), 0L);
+      assertFalse(offlinePresent.get());
+      assertFalse(data.exists());
+      assertFalse(sidecar.exists());
+    } finally {
+      manager.stop();
+      FileUtils.deleteDirectory(dataDir);
+    }
+  }
 
   private SegmentDeletionManager newManagerWithLocalFs(File dataDir, boolean preserveDeletedSegmentMetadata) {
     Map<String, Object> properties = new HashMap<>();

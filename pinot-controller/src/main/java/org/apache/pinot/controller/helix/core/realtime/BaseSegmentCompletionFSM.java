@@ -30,6 +30,7 @@ import org.apache.pinot.common.protocols.SegmentCompletionProtocol;
 import org.apache.pinot.common.utils.HashUtil;
 import org.apache.pinot.common.utils.LLCSegmentName;
 import org.apache.pinot.common.utils.URIUtils;
+import org.apache.pinot.controller.helix.core.realtime.CommitParticipationPolicy.CommitEndDecision;
 import org.apache.pinot.controller.helix.core.realtime.CommitParticipationPolicy.CommitterSelection;
 import org.apache.pinot.controller.helix.core.realtime.CommitSequencePolicy.BuildTimeExtension;
 import org.apache.pinot.controller.helix.core.realtime.CommitSequencePolicy.BuildTimeExtensionStatus;
@@ -37,6 +38,7 @@ import org.apache.pinot.controller.helix.core.realtime.segment.CommittingSegment
 import org.apache.pinot.spi.stream.StreamPartitionMsgOffset;
 import org.apache.pinot.spi.stream.StreamPartitionMsgOffsetFactory;
 import org.apache.pinot.spi.utils.CommonConstants;
+import org.apache.pinot.spi.utils.CommonConstants.Segment.Realtime.Status;
 import org.apache.pinot.spi.utils.builder.TableNameBuilder;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
@@ -94,7 +96,7 @@ public class BaseSegmentCompletionFSM implements SegmentCompletionFSM {
   protected final LLCSegmentName _segmentName;
   protected final String _rawTableName;
   protected final String _realtimeTableName;
-  protected final int _numReplicas;
+  private final int _reportingReplicaCount;
   protected final Set<String> _excludedServerStateMap;
   protected final Map<String, StreamPartitionMsgOffset> _commitStateMap;
   protected final StreamPartitionMsgOffsetFactory _streamPartitionMsgOffsetFactory;
@@ -113,6 +115,8 @@ public class BaseSegmentCompletionFSM implements SegmentCompletionFSM {
   protected final String _controllerVipUrl;
   private final CommitSequencePolicy _sequencePolicy;
   private final CommitParticipationPolicy _participationPolicy;
+  private final String _replicateFence;
+  private final boolean _replicatePauseless;
   private final Map<String, StreamPartitionMsgOffset> _reportedOffsets;
 
   BaseSegmentCompletionFSM(PinotLLCRealtimeSegmentManager segmentManager,
@@ -121,14 +125,16 @@ public class BaseSegmentCompletionFSM implements SegmentCompletionFSM {
       CommitParticipationPolicy participationPolicy) {
     _sequencePolicy = sequencePolicy;
     _participationPolicy = participationPolicy;
+    _replicateFence = segmentMetadata.getReplicateFence();
+    _replicatePauseless = segmentMetadata.isReplicatePauseless();
     _segmentName = segmentName;
     _rawTableName = _segmentName.getTableName();
     _realtimeTableName = TableNameBuilder.REALTIME.tableNameWithType(_rawTableName);
-    _numReplicas = segmentMetadata.getNumReplicas();
+    _reportingReplicaCount = participationPolicy.reportingReplicaCount(segmentMetadata.getNumReplicas());
     _segmentManager = segmentManager;
-    _commitStateMap = new HashMap<>(HashUtil.getHashMapCapacity(_numReplicas));
+    _commitStateMap = new HashMap<>(HashUtil.getHashMapCapacity(_reportingReplicaCount));
     _reportedOffsets = Collections.unmodifiableMap(_commitStateMap);
-    _excludedServerStateMap = new HashSet<>(_numReplicas);
+    _excludedServerStateMap = new HashSet<>(_reportingReplicaCount);
     _segmentCompletionManager = segmentCompletionManager;
     _startTimeMs = _segmentCompletionManager.getCurrentTimeMs();
     _maxTimeToPickWinnerMs = _startTimeMs + MAX_TIME_TO_PICK_WINNER_MS;
@@ -162,6 +168,11 @@ public class BaseSegmentCompletionFSM implements SegmentCompletionFSM {
       Preconditions.checkState(endOffset != null, "Failed to find end offset for segment: %s", segmentName);
       _winningOffset = _streamPartitionMsgOffsetFactory.create(endOffset);
       _winner = "UNKNOWN";
+    } else if (_replicateFence != null && _replicatePauseless
+        && segmentMetadata.getStatus() == Status.COMMITTING) {
+      _state = State.COMMITTER_UPLOADING;
+      _winner = segmentMetadata.getReplicateSealedOwner();
+      _winningOffset = _streamPartitionMsgOffsetFactory.create(segmentMetadata.getEndOffset());
     }
   }
 
@@ -242,6 +253,11 @@ public class BaseSegmentCompletionFSM implements SegmentCompletionFSM {
           return committerNotifiedConsumed(instanceId, offset, now);
 
         case COMMITTER_UPLOADING, COMMITTING:
+          if (_replicateFence != null && _replicatePauseless && _state == State.COMMITTER_UPLOADING
+              && instanceId.equals(_winner) && offset.compareTo(_winningOffset) == 0) {
+            SegmentCompletionProtocol.Response expired = abortIfTooLateAndReturnHold(now, instanceId, offset);
+            return expired != null ? expired : commit(instanceId, offset);
+          }
           return processConsumedAfterCommitStart(instanceId, offset, now);
 
         case COMMITTED:
@@ -264,12 +280,20 @@ public class BaseSegmentCompletionFSM implements SegmentCompletionFSM {
     StreamPartitionMsgOffset offset =
         _streamPartitionMsgOffsetFactory.create(reqParams.getStreamPartitionMsgOffset());
     long now = _segmentCompletionManager.getCurrentTimeMs();
-    if (_excludedServerStateMap.contains(instanceId)) {
-      _logger.warn("Not accepting commit from {} since it had stoppd consuming", instanceId);
-      return SegmentCompletionProtocol.RESP_FAILED;
-    }
     synchronized (this) {
+      if (_excludedServerStateMap.contains(instanceId)) {
+        _logger.warn("Not accepting commit from {} since it had stopped consuming", instanceId);
+        return SegmentCompletionProtocol.RESP_FAILED;
+      }
       _logger.info("Processing segmentCommitStart({}, {})", instanceId, offset);
+      if (!_participationPolicy.allowsCommitStart(instanceId, _winner)) {
+        return SegmentCompletionProtocol.RESP_FAILED;
+      }
+      if (_replicateFence != null && _replicatePauseless && _state == State.COMMITTER_UPLOADING
+          && instanceId.equals(_winner) && offset.compareTo(_winningOffset) == 0) {
+        SegmentCompletionProtocol.Response expired = abortIfTooLateAndReturnHold(now, instanceId, offset);
+        return expired != null ? expired : SegmentCompletionProtocol.RESP_COMMIT_CONTINUE;
+      }
       return switch (_state) {
         case PARTIAL_CONSUMING, HOLDING, COMMITTER_DECIDED, COMMITTER_UPLOADING, COMMITTING ->
             holdCommitStart(instanceId, offset, now);
@@ -331,6 +355,9 @@ public class BaseSegmentCompletionFSM implements SegmentCompletionFSM {
     final long now = _segmentCompletionManager.getCurrentTimeMs();
     synchronized (this) {
       _logger.info("Processing extendBuildTime({}, {}, {})", instanceId, offset, extTimeSec);
+      if (!_participationPolicy.allowsBuildTimeExtension(instanceId, offset, _winner, _winningOffset)) {
+        return SegmentCompletionProtocol.RESP_FAILED;
+      }
       BuildTimeExtension extension = _sequencePolicy.evaluateBuildTimeExtension(_state, instanceId, offset, _winner,
           _winningOffset, extTimeSec, now, _startTimeMs, _maxTimeAllowedToCommitMs);
       return switch (extension.status()) {
@@ -360,7 +387,12 @@ public class BaseSegmentCompletionFSM implements SegmentCompletionFSM {
     StreamPartitionMsgOffset offset =
         _streamPartitionMsgOffsetFactory.create(reqParams.getStreamPartitionMsgOffset());
     synchronized (this) {
-      if (_excludedServerStateMap.contains(instanceId)) {
+      CommitEndDecision decision = _participationPolicy.checkCommitEnd(_excludedServerStateMap.contains(instanceId),
+          () -> matchesAcceptedCommitAttempt(instanceId, offset));
+      if (decision == CommitEndDecision.REJECT) {
+        return SegmentCompletionProtocol.RESP_FAILED;
+      }
+      if (decision == CommitEndDecision.REJECT_AND_ABORT) {
         _logger.warn("Not accepting commitEnd from {} since it had stoppd consuming", instanceId);
         return abortAndReturnFailed();
       }
@@ -406,6 +438,11 @@ public class BaseSegmentCompletionFSM implements SegmentCompletionFSM {
       _logger.info("Committed segment {} at offset {} winner {}", _segmentName.getSegmentName(), offset, instanceId);
       return SegmentCompletionProtocol.RESP_COMMIT_SUCCESS;
     }
+  }
+
+  private boolean matchesAcceptedCommitAttempt(String instanceId, StreamPartitionMsgOffset offset) {
+    return (_state == State.COMMITTER_UPLOADING || _state == State.COMMITTING || _state == State.COMMITTED)
+        && instanceId.equals(_winner) && _winningOffset != null && offset.compareTo(_winningOffset) == 0;
   }
 
   private SegmentCompletionProtocol.Response abortUnexpectedCommitEnd() {
@@ -505,7 +542,7 @@ public class BaseSegmentCompletionFSM implements SegmentCompletionFSM {
   }
 
   private int numReplicasToLookFor() {
-    return _numReplicas - _excludedServerStateMap.size();
+    return _reportingReplicaCount - _excludedServerStateMap.size();
   }
 
   private SegmentCompletionProtocol.Response partialConsumingConsumed(String instanceId,
@@ -712,7 +749,11 @@ public class BaseSegmentCompletionFSM implements SegmentCompletionFSM {
         .info("Instance {} stopped consuming segment {} at offset {}, state {}, createNew: {}, reason:{}", instanceId,
             _segmentName, offset, _state, createNew, reason);
     try {
-      _segmentManager.segmentStoppedConsuming(_segmentName, instanceId);
+      if (_replicateFence != null) {
+        _segmentManager.stopReplicateConsumer(_segmentName, instanceId, _replicateFence);
+      } else {
+        _segmentManager.segmentStoppedConsuming(_segmentName, instanceId);
+      }
     } catch (Exception e) {
       _logger.error("Caught exception while processing stopped CONSUMING segment: {} on instance: {}",
           _segmentName.getSegmentName(), instanceId, e);

@@ -28,6 +28,7 @@ import java.util.Properties;
 import org.apache.kafka.clients.consumer.Consumer;
 import org.apache.kafka.clients.consumer.ConsumerRecord;
 import org.apache.kafka.clients.consumer.ConsumerRecords;
+import org.apache.kafka.clients.consumer.OffsetOutOfRangeException;
 import org.apache.kafka.common.TopicPartition;
 import org.apache.kafka.common.errors.TimeoutException;
 import org.apache.kafka.common.header.internals.RecordHeaders;
@@ -36,6 +37,7 @@ import org.apache.kafka.common.utils.Bytes;
 import org.apache.pinot.plugin.stream.kafka.KafkaMessageBatch;
 import org.apache.pinot.plugin.stream.kafka.KafkaStreamConfigProperties;
 import org.apache.pinot.spi.stream.LongMsgOffset;
+import org.apache.pinot.spi.stream.PermanentConsumerException;
 import org.apache.pinot.spi.stream.StreamConfig;
 import org.testng.annotations.Test;
 
@@ -50,6 +52,7 @@ import static org.mockito.Mockito.verify;
 import static org.mockito.Mockito.when;
 import static org.testng.Assert.assertEquals;
 import static org.testng.Assert.assertFalse;
+import static org.testng.Assert.assertThrows;
 import static org.testng.Assert.assertTrue;
 
 
@@ -120,6 +123,32 @@ public class KafkaPartitionLevelConsumerDataLossCheckTest {
     assertEquals(batch.getFirstMessageOffset().toString(), "101");
     assertFalse(batch.hasDataLoss());
     verify(mockConsumer, never()).beginningOffsets(anyCollection(), any(Duration.class));
+  }
+
+  @Test
+  public void testReplayForcesNoOffsetResetAndRejectsOutOfRange()
+      throws Exception {
+    Consumer<Bytes, Bytes> mockConsumer = mock(Consumer.class);
+    when(mockConsumer.poll(any(Duration.class))).thenThrow(new OffsetOutOfRangeException(Map.of(TOPIC_PARTITION, 90L)));
+    try (KafkaPartitionLevelConsumer consumer = createConsumerWithMock(getStreamConfig(null), mockConsumer, true)) {
+      assertEquals(consumer._consumerProp.getProperty("auto.offset.reset"), "none");
+      assertEquals(consumer._consumerProp.getProperty("allow.auto.create.topics"), "false");
+      assertEquals(consumer._consumerProp.getProperty("enable.auto.commit"), "false");
+      assertThrows(PermanentConsumerException.class, () -> consumer.fetchMessages(new LongMsgOffset(90), TIMEOUT_MS));
+    }
+  }
+
+  @Test
+  public void testReplayRejectsExpiredOffsetEvenWhenReadCommitted()
+      throws Exception {
+    Consumer<Bytes, Bytes> mockConsumer = mock(Consumer.class);
+    when(mockConsumer.poll(any(Duration.class))).thenReturn(records(record(101L)));
+    when(mockConsumer.beginningOffsets(anyCollection(), any(Duration.class))).thenReturn(Map.of(TOPIC_PARTITION, 101L));
+    StreamConfig streamConfig =
+        getStreamConfig(KafkaStreamConfigProperties.LowLevelConsumer.KAFKA_ISOLATION_LEVEL_READ_COMMITTED);
+    try (KafkaPartitionLevelConsumer consumer = createConsumerWithMock(streamConfig, mockConsumer, true)) {
+      assertThrows(PermanentConsumerException.class, () -> consumer.fetchMessages(new LongMsgOffset(100), TIMEOUT_MS));
+    }
   }
 
   /// When the log start offset cannot be determined, the gap is treated as expected rather than as loss, so a broker
@@ -203,9 +232,14 @@ public class KafkaPartitionLevelConsumerDataLossCheckTest {
 
   private static KafkaPartitionLevelConsumer createConsumerWithMock(StreamConfig streamConfig,
       Consumer<Bytes, Bytes> mockConsumer) {
+    return createConsumerWithMock(streamConfig, mockConsumer, false);
+  }
+
+  private static KafkaPartitionLevelConsumer createConsumerWithMock(StreamConfig streamConfig,
+      Consumer<Bytes, Bytes> mockConsumer, boolean strictReplay) {
     class FakeKafkaPartitionLevelConsumer extends KafkaPartitionLevelConsumer {
       FakeKafkaPartitionLevelConsumer(String clientId, StreamConfig streamConfig, int partition) {
-        super(clientId, streamConfig, partition);
+        super(clientId, streamConfig, partition, null, strictReplay);
       }
 
       @Override

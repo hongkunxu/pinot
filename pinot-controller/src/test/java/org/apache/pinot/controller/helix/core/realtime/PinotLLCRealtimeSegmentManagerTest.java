@@ -1775,6 +1775,90 @@ public class PinotLLCRealtimeSegmentManagerTest {
   }
 
   @Test
+  public void testBlockingCommitWritesOldMetadataThenSuccessorMetadataThenIdealState() {
+    FakePinotLLCRealtimeSegmentManager segmentManager = new FakePinotLLCRealtimeSegmentManager();
+    setUpNewTable(segmentManager, 2, 5, 1);
+    String committingSegment = new LLCSegmentName(RAW_TABLE_NAME, 0, 0, CURRENT_TIME_MS).getSegmentName();
+    String successor = new LLCSegmentName(RAW_TABLE_NAME, 0, 1, CURRENT_TIME_MS).getSegmentName();
+    Map<String, Map<String, String>> originalAssignment =
+        Map.of(committingSegment, Map.copyOf(segmentManager._idealState.getInstanceStateMap(committingSegment)));
+    List<String> checkpoints = new ArrayList<>();
+
+    doAnswer(invocation -> {
+      assertEquals(segmentManager._segmentZKMetadataMap.get(committingSegment).getStatus(), Status.DONE);
+      checkpoints.add("brokerRefresh");
+      return null;
+    }).when(segmentManager._mockResourceManager).sendSegmentRefreshMessage(REALTIME_TABLE_NAME, committingSegment,
+        false, true);
+    segmentManager._beforeNewSegmentZKMetadata = () -> {
+      SegmentZKMetadata oldMetadata = segmentManager._segmentZKMetadataMap.get(committingSegment);
+      assertEquals(oldMetadata.getStatus(), Status.DONE);
+      assertEquals(oldMetadata.getEndOffset(), NEXT_OFFSET);
+      assertFalse(segmentManager._segmentZKMetadataMap.containsKey(successor));
+      assertEquals(segmentManager._idealState.getRecord().getMapFields(), originalAssignment);
+      checkpoints.add("beforeSuccessorMetadata");
+    };
+    segmentManager._beforeCommitIdealStateUpdate = () -> {
+      SegmentZKMetadata successorMetadata = segmentManager._segmentZKMetadataMap.get(successor);
+      assertNotNull(successorMetadata);
+      assertEquals(successorMetadata.getStatus(), Status.IN_PROGRESS);
+      assertEquals(successorMetadata.getStartOffset(), NEXT_OFFSET);
+      assertEquals(segmentManager._idealState.getRecord().getMapFields(), originalAssignment);
+      checkpoints.add("beforeIdealState");
+    };
+
+    segmentManager.commitSegmentMetadata(REALTIME_TABLE_NAME, createCommittingSegmentDescriptor(committingSegment));
+
+    assertEquals(checkpoints, List.of("brokerRefresh", "beforeSuccessorMetadata", "beforeIdealState"));
+    assertEquals(segmentManager._segmentZKMetadataMap.get(committingSegment).getStatus(), Status.DONE);
+    assertEquals(segmentManager._segmentZKMetadataMap.get(successor).getStatus(), Status.IN_PROGRESS);
+    assertEquals(Set.copyOf(segmentManager._idealState.getInstanceStateMap(committingSegment).values()),
+        Set.of(SegmentStateModel.ONLINE));
+    assertEquals(Set.copyOf(segmentManager._idealState.getInstanceStateMap(successor).values()),
+        Set.of(SegmentStateModel.CONSUMING));
+  }
+
+  @Test
+  public void testBlockingCommitRemovesSuccessorMetadataWhenIdealStateUpdateThrows() {
+    FakePinotLLCRealtimeSegmentManager segmentManager = spy(new FakePinotLLCRealtimeSegmentManager());
+    setUpNewTable(segmentManager, 2, 5, 2);
+    String committingSegment = new LLCSegmentName(RAW_TABLE_NAME, 0, 0, CURRENT_TIME_MS).getSegmentName();
+    String successor = new LLCSegmentName(RAW_TABLE_NAME, 0, 1, CURRENT_TIME_MS).getSegmentName();
+    String otherSegment = new LLCSegmentName(RAW_TABLE_NAME, 1, 0, CURRENT_TIME_MS).getSegmentName();
+    Map<String, Map<String, String>> originalAssignment = Map.of(
+        committingSegment, Map.copyOf(segmentManager._idealState.getInstanceStateMap(committingSegment)),
+        otherSegment, Map.copyOf(segmentManager._idealState.getInstanceStateMap(otherSegment)));
+    RuntimeException updateFailure = new RuntimeException("Injected IdealState update failure");
+    doThrow(updateFailure).when(segmentManager).updateIdealStateOnSegmentCompletion(eq(REALTIME_TABLE_NAME),
+        eq(committingSegment), eq(successor), any(), any());
+
+    ZkHelixPropertyStore<ZNRecord> propertyStore = segmentManager._mockResourceManager.getPropertyStore();
+    String successorMetadataPath = ZKMetadataProvider.constructPropertyStorePathForSegment(REALTIME_TABLE_NAME,
+        successor);
+    when(propertyStore.remove(successorMetadataPath, AccessOption.PERSISTENT)).thenAnswer(invocation -> {
+      SegmentZKMetadata removedMetadata = segmentManager._segmentZKMetadataMap.remove(successor);
+      assertNotNull(removedMetadata);
+      assertEquals(removedMetadata.getStatus(), Status.IN_PROGRESS);
+      segmentManager._segmentZKMetadataVersionMap.remove(successor);
+      return true;
+    });
+
+    RuntimeException thrown = expectThrows(RuntimeException.class,
+        () -> segmentManager.commitSegmentMetadata(REALTIME_TABLE_NAME,
+            createCommittingSegmentDescriptor(committingSegment)));
+
+    assertSame(thrown, updateFailure);
+    verify(propertyStore).remove(successorMetadataPath, AccessOption.PERSISTENT);
+    verify(propertyStore).remove(anyString(), eq(AccessOption.PERSISTENT));
+    assertEquals(segmentManager._segmentZKMetadataMap.keySet(), Set.of(committingSegment, otherSegment));
+    SegmentZKMetadata oldMetadata = segmentManager._segmentZKMetadataMap.get(committingSegment);
+    assertEquals(oldMetadata.getStatus(), Status.DONE);
+    assertEquals(oldMetadata.getEndOffset(), NEXT_OFFSET);
+    assertEquals(segmentManager._segmentZKMetadataMap.get(otherSegment).getStatus(), Status.IN_PROGRESS);
+    assertEquals(segmentManager._idealState.getRecord().getMapFields(), originalAssignment);
+  }
+
+  @Test
   public void testCommitSegmentMetadataSkipsIdealStateFetchWhenPartitionIdsAvailable() {
     PinotHelixResourceManager mockHelixResourceManager = mock(PinotHelixResourceManager.class);
     FakePinotLLCRealtimeSegmentManager segmentManager =
@@ -2166,6 +2250,11 @@ public class PinotLLCRealtimeSegmentManagerTest {
     ZkHelixPropertyStore<ZNRecord> propertyStore = segmentManager._mockResourceManager.getPropertyStore();
     when(propertyStore.create(eq(newConsumingSegmentPath), any(), eq(AccessOption.PERSISTENT))).thenReturn(false);
     when(propertyStore.exists(newConsumingSegmentPath, AccessOption.PERSISTENT)).thenReturn(true);
+    SegmentZKMetadata concurrentSuccessor = new SegmentZKMetadata(newConsumingSegment);
+    concurrentSuccessor.setStatus(Status.IN_PROGRESS);
+    concurrentSuccessor.setStartOffset(NEXT_OFFSET);
+    when(segmentManager._mockResourceManager.getSegmentZKMetadata(REALTIME_TABLE_NAME, newConsumingSegment))
+        .thenReturn(concurrentSuccessor);
 
     segmentManager.commitSegmentMetadataToCommitting(REALTIME_TABLE_NAME,
         createCommittingSegmentDescriptor(committingSegment));
@@ -3846,12 +3935,16 @@ public class PinotLLCRealtimeSegmentManagerTest {
     @Override
     protected SegmentZKMetadata getSegmentZKMetadata(String realtimeTableName, String segmentName,
         @Nullable Stat stat) {
-      Preconditions.checkState(_segmentZKMetadataMap.containsKey(segmentName));
+      SegmentZKMetadata metadata = _segmentZKMetadataMap.get(segmentName);
+      if (metadata == null) {
+        metadata = _mockResourceManager.getSegmentZKMetadata(realtimeTableName, segmentName);
+      }
+      Preconditions.checkState(metadata != null);
       if (stat != null) {
         stat.setVersion(_segmentZKMetadataVersionMap.get(segmentName));
         stat.setMtime(_segmentZKMetadataModifiedTimeMap.getOrDefault(segmentName, CURRENT_TIME_MS));
       }
-      return new SegmentZKMetadata(new ZNRecord(_segmentZKMetadataMap.get(segmentName).toZNRecord()));
+      return new SegmentZKMetadata(new ZNRecord(metadata.toZNRecord()));
     }
 
     @Override

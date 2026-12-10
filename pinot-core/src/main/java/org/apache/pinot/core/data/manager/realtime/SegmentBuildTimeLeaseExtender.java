@@ -26,6 +26,7 @@ import java.util.concurrent.Future;
 import java.util.concurrent.ScheduledExecutorService;
 import java.util.concurrent.ScheduledThreadPoolExecutor;
 import java.util.concurrent.TimeUnit;
+import javax.annotation.Nullable;
 import org.apache.commons.lang3.tuple.Pair;
 import org.apache.pinot.common.metrics.ServerMetrics;
 import org.apache.pinot.common.protocols.SegmentCompletionProtocol;
@@ -124,10 +125,15 @@ public class SegmentBuildTimeLeaseExtender {
   /// @param initialBuildTimeMs is the initial time budget that SegmentCompletionManager has allocated.
   /// @param offset The offset at which this segment is being built.
   public void addSegment(String segmentId, long initialBuildTimeMs, StreamPartitionMsgOffset offset) {
+    addSegment(segmentId, initialBuildTimeMs, offset, null);
+  }
+
+  public void addSegment(String segmentId, long initialBuildTimeMs, StreamPartitionMsgOffset offset,
+      @Nullable String replicateFence) {
     final long initialDelayMs = initialBuildTimeMs * 9 / 10;
     final SegmentCompletionProtocol.Request.Params reqParams = new SegmentCompletionProtocol.Request.Params();
     reqParams.withStreamPartitionMsgOffset(offset.toString()).withSegmentName(segmentId)
-        .withExtraTimeSec(EXTRA_TIME_SECONDS).withInstanceId(_instanceId);
+        .withExtraTimeSec(EXTRA_TIME_SECONDS).withInstanceId(_instanceId).withReplicateFence(replicateFence);
     Future future = _executor
         .scheduleWithFixedDelay(new LeaseExtender(reqParams), initialDelayMs, REPEAT_REQUEST_PERIOD_SEC * 1000L,
             TimeUnit.MILLISECONDS);

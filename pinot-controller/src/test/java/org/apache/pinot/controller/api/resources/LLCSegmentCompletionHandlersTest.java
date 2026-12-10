@@ -28,6 +28,7 @@ import static org.mockito.Mockito.mock;
 import static org.mockito.Mockito.verify;
 import static org.mockito.Mockito.when;
 import static org.testng.Assert.assertEquals;
+import static org.testng.Assert.assertNull;
 
 
 /// Tests reason-code binding at the segment-completion REST resource boundary.
@@ -43,9 +44,11 @@ public class LLCSegmentCompletionHandlersTest {
     LLCSegmentCompletionHandlers handler = new LLCSegmentCompletionHandlers();
     handler._segmentCompletionManager = segmentCompletionManager;
 
-    handler.segmentCommitStart(INSTANCE_ID, SEGMENT_NAME, OFFSET, 4000, 1000, 2000, 6000, 5000, "legacyReason", 100);
+    handler.segmentCommitStart(INSTANCE_ID, SEGMENT_NAME, null, OFFSET, 4000, 1000, 2000, 6000, 5000,
+        "legacyReason", 100);
 
     SegmentCompletionProtocol.Request.Params params = captureSegmentCommitStartParams(segmentCompletionManager);
+    assertNull(params.getReplicateFence());
     assertEquals(params.getReason(), SegmentCompletionProtocol.REASON_ROW_LIMIT);
     assertEquals(params.getReasonCode(), SegmentCompletionProtocol.ReasonCode.ROW_LIMIT);
   }
@@ -57,7 +60,7 @@ public class LLCSegmentCompletionHandlersTest {
     LLCSegmentCompletionHandlers handler = new LLCSegmentCompletionHandlers();
     handler._segmentCompletionManager = segmentCompletionManager;
 
-    handler.segmentCommitStart(INSTANCE_ID, SEGMENT_NAME, OFFSET, 4000, 1000, 2000, 6000, 5000,
+    handler.segmentCommitStart(INSTANCE_ID, SEGMENT_NAME, null, OFFSET, 4000, 1000, 2000, 6000, 5000,
         SegmentCompletionProtocol.REASON_TIME_LIMIT, 999);
 
     SegmentCompletionProtocol.Request.Params params = captureSegmentCommitStartParams(segmentCompletionManager);
@@ -72,12 +75,14 @@ public class LLCSegmentCompletionHandlersTest {
     LLCSegmentCompletionHandlers handler = new LLCSegmentCompletionHandlers();
     handler._segmentCompletionManager = segmentCompletionManager;
 
-    handler.segmentConsumed(INSTANCE_ID, SEGMENT_NAME, OFFSET, "legacyReason", 100, 4000, 6000);
+    handler.segmentConsumed(INSTANCE_ID, SEGMENT_NAME, "segment-incarnation:2", OFFSET, "legacyReason", 100,
+        4000, 6000);
 
     ArgumentCaptor<SegmentCompletionProtocol.Request.Params> paramsCaptor =
         ArgumentCaptor.forClass(SegmentCompletionProtocol.Request.Params.class);
     verify(segmentCompletionManager).segmentConsumed(paramsCaptor.capture());
     SegmentCompletionProtocol.Request.Params params = paramsCaptor.getValue();
+    assertEquals(params.getReplicateFence(), "segment-incarnation:2");
     assertEquals(params.getReason(), SegmentCompletionProtocol.REASON_ROW_LIMIT);
     assertEquals(params.getReasonCode(), SegmentCompletionProtocol.ReasonCode.ROW_LIMIT);
   }

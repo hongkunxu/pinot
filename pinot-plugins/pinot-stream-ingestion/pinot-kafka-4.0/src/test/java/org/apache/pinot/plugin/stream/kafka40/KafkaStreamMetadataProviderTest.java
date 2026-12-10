@@ -26,10 +26,22 @@ import java.util.Map;
 import java.util.Properties;
 import java.util.stream.Collectors;
 import java.util.stream.IntStream;
+import org.apache.kafka.clients.admin.AdminClient;
+import org.apache.kafka.clients.admin.Config;
+import org.apache.kafka.clients.admin.ConfigEntry;
+import org.apache.kafka.clients.admin.DescribeClusterResult;
+import org.apache.kafka.clients.admin.DescribeConfigsResult;
+import org.apache.kafka.clients.admin.DescribeTopicsResult;
+import org.apache.kafka.clients.admin.TopicDescription;
 import org.apache.kafka.clients.consumer.Consumer;
 import org.apache.kafka.clients.consumer.OffsetAndTimestamp;
+import org.apache.kafka.common.KafkaFuture;
 import org.apache.kafka.common.PartitionInfo;
 import org.apache.kafka.common.TopicPartition;
+import org.apache.kafka.common.TopicPartitionInfo;
+import org.apache.kafka.common.Uuid;
+import org.apache.kafka.common.config.ConfigResource;
+import org.apache.kafka.common.config.TopicConfig;
 import org.apache.kafka.common.utils.Bytes;
 import org.apache.pinot.spi.stream.ConsumerPartitionState;
 import org.apache.pinot.spi.stream.LongMsgOffset;
@@ -37,27 +49,98 @@ import org.apache.pinot.spi.stream.OffsetCriteria;
 import org.apache.pinot.spi.stream.PartitionGroupConsumptionStatus;
 import org.apache.pinot.spi.stream.PartitionGroupMetadata;
 import org.apache.pinot.spi.stream.PartitionLagState;
+import org.apache.pinot.spi.stream.PermanentConsumerException;
 import org.apache.pinot.spi.stream.StreamConfig;
 import org.apache.pinot.spi.stream.StreamConfigProperties;
 import org.apache.pinot.spi.stream.StreamMessageMetadata;
 import org.apache.pinot.spi.stream.StreamMetadataProvider;
 import org.apache.pinot.spi.stream.StreamPartitionMsgOffset;
+import org.apache.pinot.spi.stream.StreamReplayPartitionMetadata;
 import org.apache.pinot.spi.stream.TransientConsumerException;
 import org.mockito.ArgumentCaptor;
 import org.testng.annotations.Test;
 
 import static org.mockito.ArgumentMatchers.any;
 import static org.mockito.ArgumentMatchers.eq;
+import static org.mockito.Mockito.doReturn;
 import static org.mockito.Mockito.mock;
 import static org.mockito.Mockito.never;
+import static org.mockito.Mockito.spy;
 import static org.mockito.Mockito.times;
 import static org.mockito.Mockito.verify;
 import static org.mockito.Mockito.when;
 import static org.testng.Assert.assertEquals;
+import static org.testng.Assert.assertThrows;
 
 
 public class KafkaStreamMetadataProviderTest {
   private static final ThreadLocal<Consumer<Bytes, Bytes>> MOCK_CONSUMER = new ThreadLocal<>();
+
+  @Test
+  public void testReplayRequiresMatchingIdentityAndRetainedUncompactedRange()
+      throws Exception {
+    String topicName = "asset";
+    int partitionId = 2;
+    TopicPartition partition = new TopicPartition(topicName, partitionId);
+    Consumer<Bytes, Bytes> consumer = mockConsumer(topicName, 3);
+    when(consumer.beginningOffsets(eq(List.of(partition)), any(Duration.class)))
+        .thenReturn(Map.of(partition, 100L));
+    when(consumer.endOffsets(eq(List.of(partition)), any(Duration.class)))
+        .thenReturn(Map.of(partition, 200L));
+    AdminClient admin = mock(AdminClient.class);
+    DescribeClusterResult clusterResult = mock(DescribeClusterResult.class);
+    when(admin.describeCluster()).thenReturn(clusterResult);
+    when(clusterResult.clusterId()).thenReturn(KafkaFuture.completedFuture("replay-cluster"));
+    TopicDescription topic = mock(TopicDescription.class);
+    Uuid topicId = Uuid.randomUuid();
+    when(topic.topicId()).thenReturn(topicId);
+    TopicPartitionInfo partitionInfo = mock(TopicPartitionInfo.class);
+    when(partitionInfo.partition()).thenReturn(partitionId);
+    when(topic.partitions()).thenReturn(List.of(partitionInfo));
+    DescribeTopicsResult topicsResult = mock(DescribeTopicsResult.class);
+    when(admin.describeTopics(List.of(topicName))).thenReturn(topicsResult);
+    when(topicsResult.topicNameValues()).thenReturn(Map.of(topicName, KafkaFuture.completedFuture(topic)));
+    ConfigResource topicResource = new ConfigResource(ConfigResource.Type.TOPIC, topicName);
+    DescribeConfigsResult configsResult = mock(DescribeConfigsResult.class);
+    when(admin.describeConfigs(List.of(topicResource))).thenReturn(configsResult);
+    Config deletePolicy = new Config(List.of(new ConfigEntry(TopicConfig.CLEANUP_POLICY_CONFIG, "delete")));
+    when(configsResult.values()).thenReturn(Map.of(topicResource, KafkaFuture.completedFuture(deletePolicy)));
+
+    StreamConfig streamConfig = getStreamConfig(topicName);
+    streamConfig.getStreamConfigsMap().put("stream.kafka.partition.ids", String.valueOf(partitionId));
+    MOCK_CONSUMER.set(consumer);
+    try (KafkaStreamMetadataProvider provider =
+        spy(new MockKafkaStreamMetadataProvider("client", streamConfig, partitionId, true))) {
+      verify(consumer, never()).partitionsFor(eq(topicName), any(Duration.class));
+      assertEquals(provider._consumerProp.getProperty("allow.auto.create.topics"), "false");
+      doReturn(admin).when(provider).getOrCreateSharedAdminClient();
+      StreamReplayPartitionMetadata metadata = provider.fetchReplayPartitionMetadata(partitionId, 10000);
+      String identity = "replay-cluster/" + topicId + "/" + partitionId;
+      assertEquals(metadata.getSourceIdentity(), identity);
+      metadata.validate(identity, new LongMsgOffset(100), new LongMsgOffset(200));
+      assertThrows(PermanentConsumerException.class,
+          () -> metadata.validate(identity, new LongMsgOffset(99), new LongMsgOffset(200)));
+      assertThrows(TransientConsumerException.class,
+          () -> metadata.validate(identity, new LongMsgOffset(100), new LongMsgOffset(201)));
+      assertThrows(PermanentConsumerException.class,
+          () -> metadata.validate("another-incarnation", new LongMsgOffset(100), null));
+      assertThrows(PermanentConsumerException.class, () -> provider.fetchReplayPartitionMetadata(1, 10000));
+
+      Config compactPolicy = new Config(List.of(new ConfigEntry(TopicConfig.CLEANUP_POLICY_CONFIG, "compact,delete")));
+      when(configsResult.values()).thenReturn(Map.of(topicResource, KafkaFuture.completedFuture(compactPolicy)));
+      assertThrows(PermanentConsumerException.class, () -> provider.fetchReplayPartitionMetadata(partitionId, 10000));
+
+      when(configsResult.values()).thenReturn(Map.of(topicResource, KafkaFuture.completedFuture(deletePolicy)));
+      TopicDescription replacementTopic = mock(TopicDescription.class);
+      when(replacementTopic.topicId()).thenReturn(Uuid.randomUuid());
+      when(topicsResult.topicNameValues())
+          .thenReturn(Map.of(topicName, KafkaFuture.completedFuture(topic)))
+          .thenReturn(Map.of(topicName, KafkaFuture.completedFuture(replacementTopic)));
+      assertThrows(PermanentConsumerException.class, () -> provider.fetchReplayPartitionMetadata(partitionId, 10000));
+    } finally {
+      MOCK_CONSUMER.remove();
+    }
+  }
 
   @Test
   public void testComputePartitionGroupMetadataRecoversMissingLowPartitionId()
@@ -444,6 +527,10 @@ public class KafkaStreamMetadataProviderTest {
 
     MockKafkaStreamMetadataProvider(String clientId, StreamConfig streamConfig, int partition) {
       super(clientId, streamConfig, partition);
+    }
+
+    MockKafkaStreamMetadataProvider(String clientId, StreamConfig streamConfig, int partition, boolean strictReplay) {
+      super(clientId, streamConfig, partition, strictReplay);
     }
 
     @Override

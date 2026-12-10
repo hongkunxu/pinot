@@ -2609,6 +2609,16 @@ public class CommonConstants {
       public static final String START_OFFSET = "segment.realtime.startOffset";
       public static final String END_OFFSET = "segment.realtime.endOffset";
       public static final String NUM_REPLICAS = "segment.realtime.numReplicas";
+      public static final String REPLICATE_MODE = "segment.realtime.replicateMode";
+      public static final String REPLICATE_MODE_ROUTING = "replicateMode";
+      public static final String REPLICATE_OWNER_GENERATION = "segment.realtime.replicateOwnerGeneration";
+      public static final String REPLICATE_PREVIOUS_OWNERS = "segment.realtime.replicatePreviousOwners";
+      public static final String REPLICATE_SEALED_OWNER = "segment.realtime.replicateSealedOwner";
+      public static final String REPLICATE_SOURCE_IDENTITY = "segment.realtime.replicateSourceIdentity";
+      public static final String REPLICATE_INGESTION_PROFILE = "segment.realtime.replicateIngestionProfile";
+      public static final String REPLICATE_FANOUT_PENDING = "segment.realtime.replicateFanoutPending";
+      public static final String REPLICATE_PAUSELESS = "segment.realtime.replicatePauseless";
+      public static final String REPLICATE_INCARNATION = "segment.realtime.replicateIncarnation";
       public static final String FLUSH_THRESHOLD_SIZE = "segment.flush.threshold.size";
       @Deprecated
       public static final String FLUSH_THRESHOLD_TIME = "segment.flush.threshold.time";

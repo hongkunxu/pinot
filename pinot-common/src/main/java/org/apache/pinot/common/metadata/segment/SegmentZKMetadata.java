@@ -22,9 +22,11 @@ import com.fasterxml.jackson.core.type.TypeReference;
 import com.fasterxml.jackson.databind.JsonNode;
 import com.fasterxml.jackson.databind.node.ObjectNode;
 import java.io.IOException;
+import java.util.List;
 import java.util.Map;
 import java.util.TreeMap;
 import java.util.concurrent.TimeUnit;
+import javax.annotation.Nullable;
 import org.apache.commons.collections4.MapUtils;
 import org.apache.helix.zookeeper.datamodel.ZNRecord;
 import org.apache.pinot.common.metadata.ZKMetadata;
@@ -368,6 +370,91 @@ public class SegmentZKMetadata implements ZKMetadata {
 
   public void setNumReplicas(int numReplicas) {
     setNonNegativeValue(Segment.Realtime.NUM_REPLICAS, numReplicas);
+  }
+
+  /// Returns the consumption mode captured when this segment was created. Legacy metadata defaults to false.
+  public boolean isReplicateMode() {
+    return Boolean.parseBoolean(_simpleFields.get(Segment.Realtime.REPLICATE_MODE));
+  }
+
+  public void setReplicateMode(boolean replicateMode) {
+    setValue(Segment.Realtime.REPLICATE_MODE, replicateMode);
+  }
+
+  @Nullable
+  public String getReplicateSealedOwner() {
+    return _simpleFields.get(Segment.Realtime.REPLICATE_SEALED_OWNER);
+  }
+
+  public void setReplicateSealedOwner(String value) {
+    setValue(Segment.Realtime.REPLICATE_SEALED_OWNER, value);
+  }
+
+  @Nullable
+  public String getReplicateSourceIdentity() {
+    return _simpleFields.get(Segment.Realtime.REPLICATE_SOURCE_IDENTITY);
+  }
+
+  public void setReplicateSourceIdentity(String value) {
+    setValue(Segment.Realtime.REPLICATE_SOURCE_IDENTITY, value);
+  }
+
+  @Nullable
+  public String getReplicateIngestionProfile() {
+    return _simpleFields.get(Segment.Realtime.REPLICATE_INGESTION_PROFILE);
+  }
+
+  public void setReplicateIngestionProfile(String value) {
+    setValue(Segment.Realtime.REPLICATE_INGESTION_PROFILE, value);
+  }
+
+  @Nullable
+  public String getReplicateIncarnation() {
+    return _simpleFields.get(Segment.Realtime.REPLICATE_INCARNATION);
+  }
+
+  /// Identifies the segment incarnation and the generation of its current owner.
+  @Nullable
+  public String getReplicateFence() {
+    String incarnation = getReplicateIncarnation();
+    return incarnation != null ? incarnation + ":" + getReplicateOwnerGeneration() : null;
+  }
+
+  public void setReplicateIncarnation(String value) {
+    setValue(Segment.Realtime.REPLICATE_INCARNATION, value);
+  }
+
+  public long getReplicateOwnerGeneration() {
+    return _znRecord.getLongField(Segment.Realtime.REPLICATE_OWNER_GENERATION, 0);
+  }
+
+  public void setReplicateOwnerGeneration(long generation) {
+    setNonNegativeValue(Segment.Realtime.REPLICATE_OWNER_GENERATION, generation);
+  }
+
+  public List<String> getReplicatePreviousOwners() {
+    List<String> owners = _znRecord.getListField(Segment.Realtime.REPLICATE_PREVIOUS_OWNERS);
+    return owners != null ? owners : List.of();
+  }
+
+  public void setReplicatePreviousOwners(List<String> owners) {
+    _znRecord.setListField(Segment.Realtime.REPLICATE_PREVIOUS_OWNERS, owners);
+  }
+
+  public boolean isReplicateFanoutPending() {
+    return _znRecord.getBooleanField(Segment.Realtime.REPLICATE_FANOUT_PENDING, false);
+  }
+
+  public void setReplicateFanoutPending(boolean pending) {
+    setValue(Segment.Realtime.REPLICATE_FANOUT_PENDING, pending ? Boolean.TRUE : null);
+  }
+
+  public boolean isReplicatePauseless() {
+    return _znRecord.getBooleanField(Segment.Realtime.REPLICATE_PAUSELESS, false);
+  }
+
+  public void setReplicatePauseless(boolean pauseless) {
+    setValue(Segment.Realtime.REPLICATE_PAUSELESS, pauseless);
   }
 
   /* FOR PARALLEL PUSH PROTECTION */

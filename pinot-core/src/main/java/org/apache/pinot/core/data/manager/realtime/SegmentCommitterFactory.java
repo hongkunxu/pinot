@@ -53,6 +53,12 @@ public class SegmentCommitterFactory {
   public SegmentCommitter createSegmentCommitter(SegmentCompletionProtocol.Request.Params params,
       String controllerVipUrl)
       throws URISyntaxException {
+    return createSegmentCommitter(params, controllerVipUrl, PauselessConsumptionUtils.isPauselessEnabled(_tableConfig));
+  }
+
+  public SegmentCommitter createSegmentCommitter(SegmentCompletionProtocol.Request.Params params,
+      String controllerVipUrl, boolean pauseless)
+      throws URISyntaxException {
     InstanceDataManagerConfig instanceDataManagerConfig = _indexLoadingConfig.getInstanceDataManagerConfig();
 
     boolean uploadToFs = instanceDataManagerConfig.isUploadSegmentToDeepStore();
@@ -61,7 +67,8 @@ public class SegmentCommitterFactory {
       uploadToFs = streamConfigServerUploadToDeepStore;
     }
 
-    String peerSegmentDownloadScheme = _tableConfig.getValidationConfig().getPeerSegmentDownloadScheme();
+    String peerSegmentDownloadScheme = params.getReplicateFence() != null
+        ? null : _tableConfig.getValidationConfig().getPeerSegmentDownloadScheme();
     String segmentStoreUri = _indexLoadingConfig.getSegmentStoreURI();
 
     SegmentUploader segmentUploader;
@@ -77,7 +84,7 @@ public class SegmentCommitterFactory {
           _protocolHandler.getAuthProvider(), _tableConfig.getTableName());
     }
 
-    if (PauselessConsumptionUtils.isPauselessEnabled(_tableConfig)) {
+    if (pauseless) {
       return new PauselessSegmentCommitter(_logger, _protocolHandler, params, segmentUploader,
           peerSegmentDownloadScheme, _serverMetrics);
     }
