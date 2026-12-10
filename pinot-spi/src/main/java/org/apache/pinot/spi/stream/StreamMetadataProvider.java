@@ -66,6 +66,13 @@ public interface StreamMetadataProvider extends Closeable {
   StreamPartitionMsgOffset fetchStreamPartitionOffset(OffsetCriteria offsetCriteria, long timeoutMillis)
       throws TimeoutException;
 
+  /// Resolves the source incarnation and currently readable bounds of a partition for strict replay.
+  /// Plugins without this capability reject callers instead of substituting ordinary offset discovery.
+  default StreamReplayPartitionMetadata fetchReplayPartitionMetadata(int streamPartitionId, long timeoutMillis)
+      throws TimeoutException {
+    throw new PermanentConsumerException("Strict stream replay is not supported");
+  }
+
   /// Computes the list of [PartitionGroupMetadata] for the latest state of the stream, using the current
   /// [PartitionGroupConsumptionStatus].
   ///

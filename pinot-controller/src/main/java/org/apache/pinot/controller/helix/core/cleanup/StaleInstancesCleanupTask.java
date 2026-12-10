@@ -26,6 +26,7 @@ import java.util.Properties;
 import java.util.Set;
 import org.apache.helix.model.IdealState;
 import org.apache.pinot.common.assignment.PartitionAssignmentUtils;
+import org.apache.pinot.common.assignment.ReplicateModeAssignmentUtils;
 import org.apache.pinot.common.metrics.ControllerGauge;
 import org.apache.pinot.common.metrics.ControllerMetrics;
 import org.apache.pinot.controller.ControllerConf;
@@ -146,6 +147,7 @@ public class StaleInstancesCleanupTask extends BasePeriodicTask {
           is.getPartitionSet().forEach(partitionName -> serverInstancesInUse.addAll(is.getInstanceSet(partitionName)));
           // The instances of the partition assignment are in use although they might host no segment
           serverInstancesInUse.addAll(PartitionAssignmentUtils.getAllInstances(is));
+          serverInstancesInUse.addAll(ReplicateModeAssignmentUtils.getAllInstances(is));
         }));
     return serverInstancesInUse;
   }

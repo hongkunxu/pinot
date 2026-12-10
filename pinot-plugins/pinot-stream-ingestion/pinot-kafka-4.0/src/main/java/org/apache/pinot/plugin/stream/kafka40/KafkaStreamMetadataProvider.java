@@ -36,10 +36,16 @@ import java.util.concurrent.TimeUnit;
 import java.util.stream.Collectors;
 import org.apache.commons.collections4.CollectionUtils;
 import org.apache.kafka.clients.admin.AdminClient;
+import org.apache.kafka.clients.admin.ConfigEntry;
 import org.apache.kafka.clients.admin.ListTopicsResult;
+import org.apache.kafka.clients.admin.TopicDescription;
 import org.apache.kafka.clients.consumer.OffsetAndTimestamp;
 import org.apache.kafka.common.PartitionInfo;
 import org.apache.kafka.common.TopicPartition;
+import org.apache.kafka.common.Uuid;
+import org.apache.kafka.common.config.ConfigResource;
+import org.apache.kafka.common.config.TopicConfig;
+import org.apache.kafka.common.errors.AuthorizationException;
 import org.apache.kafka.common.errors.TimeoutException;
 import org.apache.pinot.plugin.stream.kafka.KafkaConsumerPartitionLag;
 import org.apache.pinot.plugin.stream.kafka.KafkaPartitionSubsetUtils;
@@ -54,6 +60,7 @@ import org.apache.pinot.spi.stream.StreamConfig;
 import org.apache.pinot.spi.stream.StreamMessageMetadata;
 import org.apache.pinot.spi.stream.StreamMetadataProvider;
 import org.apache.pinot.spi.stream.StreamPartitionMsgOffset;
+import org.apache.pinot.spi.stream.StreamReplayPartitionMetadata;
 import org.apache.pinot.spi.stream.TransientConsumerException;
 import org.apache.pinot.spi.utils.TimeUtils;
 import org.slf4j.Logger;
@@ -73,12 +80,18 @@ public class KafkaStreamMetadataProvider extends KafkaPartitionLevelConnectionHa
   }
 
   public KafkaStreamMetadataProvider(String clientId, StreamConfig streamConfig, int partition) {
-    super(clientId, streamConfig, partition);
+    this(clientId, streamConfig, partition, false);
+  }
+
+  KafkaStreamMetadataProvider(String clientId, StreamConfig streamConfig, int partition, boolean strictReplay) {
+    super(clientId, streamConfig, partition, null, strictReplay);
     List<Integer> subset =
         KafkaPartitionSubsetUtils.getPartitionIdsFromConfig(_config.getStreamConfigMap());
     if (subset != null) {
       _partitionIdSubset = Collections.unmodifiableList(subset);
-      validatePartitionIds(_partitionIdSubset);
+      if (!strictReplay) {
+        validatePartitionIds(_partitionIdSubset);
+      }
     } else {
       _partitionIdSubset = List.of();
     }
@@ -114,6 +127,80 @@ public class KafkaStreamMetadataProvider extends KafkaPartitionLevelConnectionHa
     } catch (TimeoutException e) {
       throw new TransientConsumerException(e);
     }
+  }
+
+  @Override
+  public synchronized StreamReplayPartitionMetadata fetchReplayPartitionMetadata(int streamPartitionId,
+      long timeoutMillis)
+      throws java.util.concurrent.TimeoutException {
+    requireReplayInput(streamPartitionId >= 0, "Invalid replay partition");
+    requireReplayInput(_partitionIdSubset.isEmpty() || _partitionIdSubset.contains(streamPartitionId),
+        "Replay partition is outside the configured subset");
+    Preconditions.checkArgument(timeoutMillis > 0, "Replay metadata lookup requires a positive timeout");
+    long startedNs = System.nanoTime();
+    AdminClient admin = getOrCreateSharedAdminClient();
+    ConfigResource topicResource = new ConfigResource(ConfigResource.Type.TOPIC, _topic);
+    try {
+      var clusterIdResult = admin.describeCluster().clusterId();
+      var topicResult = admin.describeTopics(List.of(_topic)).topicNameValues().get(_topic);
+      var topicConfigResult = admin.describeConfigs(List.of(topicResource)).values().get(topicResource);
+      String clusterId = clusterIdResult.get(remainingReplayLookupMillis(startedNs, timeoutMillis),
+          TimeUnit.MILLISECONDS);
+      TopicDescription topic = topicResult.get(remainingReplayLookupMillis(startedNs, timeoutMillis),
+          TimeUnit.MILLISECONDS);
+      requireReplayInput(clusterId != null && !clusterId.isBlank()
+              && topic.topicId() != null && !Uuid.ZERO_UUID.equals(topic.topicId()),
+          "Kafka did not provide a cluster and topic identity for strict replay");
+      requireReplayInput(topic.partitions().stream().anyMatch(partition -> partition.partition()
+          == streamPartitionId), "Replay partition does not exist in the configured Kafka topic");
+      ConfigEntry cleanupPolicy = topicConfigResult.get(remainingReplayLookupMillis(startedNs, timeoutMillis),
+          TimeUnit.MILLISECONDS).get(TopicConfig.CLEANUP_POLICY_CONFIG);
+      requireReplayInput(cleanupPolicy != null && cleanupPolicy.value() != null
+              && TopicConfig.CLEANUP_POLICY_DELETE.equals(cleanupPolicy.value().strip()),
+          "Strict replay requires a Kafka topic with cleanup.policy=delete");
+
+      TopicPartition partition = new TopicPartition(_topic, streamPartitionId);
+      List<TopicPartition> partitions = List.of(partition);
+      Long earliest = _consumer.beginningOffsets(partitions,
+          Duration.ofMillis(remainingReplayLookupMillis(startedNs, timeoutMillis))).get(partition);
+      Long visibleEnd = _consumer.endOffsets(partitions,
+          Duration.ofMillis(remainingReplayLookupMillis(startedNs, timeoutMillis))).get(partition);
+      if (earliest == null || visibleEnd == null || earliest < 0 || visibleEnd < earliest) {
+        throw new TransientConsumerException(
+            new IllegalStateException("Kafka did not provide readable offset bounds for strict replay"));
+      }
+      // A name-based offset lookup may cross a topic deletion and recreation.
+      TopicDescription confirmedTopic = admin.describeTopics(List.of(_topic)).topicNameValues().get(_topic)
+          .get(remainingReplayLookupMillis(startedNs, timeoutMillis), TimeUnit.MILLISECONDS);
+      requireReplayInput(topic.topicId().equals(confirmedTopic.topicId()),
+          "Kafka topic changed during strict replay metadata lookup");
+      return new StreamReplayPartitionMetadata(clusterId + "/" + topic.topicId() + "/" + streamPartitionId,
+          new LongMsgOffset(earliest), new LongMsgOffset(visibleEnd));
+    } catch (InterruptedException e) {
+      Thread.currentThread().interrupt();
+      throw new TransientConsumerException(e);
+    } catch (ExecutionException e) {
+      Throwable cause = e.getCause();
+      if (cause instanceof AuthorizationException) {
+        throw new PermanentConsumerException(cause);
+      }
+      throw new TransientConsumerException(cause);
+    }
+  }
+
+  private static void requireReplayInput(boolean valid, String message) {
+    if (!valid) {
+      throw new PermanentConsumerException(message);
+    }
+  }
+
+  private static long remainingReplayLookupMillis(long startedNs, long timeoutMillis)
+      throws java.util.concurrent.TimeoutException {
+    long remaining = timeoutMillis - TimeUnit.NANOSECONDS.toMillis(System.nanoTime() - startedNs);
+    if (remaining <= 0) {
+      throw new java.util.concurrent.TimeoutException("Kafka replay metadata lookup timed out");
+    }
+    return remaining;
   }
 
   @Override

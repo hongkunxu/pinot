@@ -30,6 +30,7 @@ import java.util.Set;
 import javax.annotation.Nullable;
 import javax.ws.rs.core.HttpHeaders;
 import javax.ws.rs.core.Response;
+import org.apache.commons.lang3.StringUtils;
 import org.apache.commons.lang3.tuple.Pair;
 import org.apache.helix.model.IdealState;
 import org.apache.helix.zookeeper.datamodel.ZNRecord;
@@ -46,6 +47,8 @@ import org.apache.pinot.controller.ControllerConf;
 import org.apache.pinot.controller.api.exception.ControllerApplicationException;
 import org.apache.pinot.controller.api.resources.ResourceUtils;
 import org.apache.pinot.controller.helix.core.PinotHelixResourceManager;
+import org.apache.pinot.controller.util.SegmentArtifactUtils;
+import org.apache.pinot.core.data.manager.realtime.SegmentCompletionUtils;
 import org.apache.pinot.segment.local.utils.SegmentPushUtils;
 import org.apache.pinot.segment.spi.SegmentMetadata;
 import org.apache.pinot.spi.config.table.TableConfig;
@@ -53,6 +56,7 @@ import org.apache.pinot.spi.filesystem.PinotFS;
 import org.apache.pinot.spi.filesystem.PinotFSFactory;
 import org.apache.pinot.spi.ingestion.batch.spec.Constants;
 import org.apache.pinot.spi.utils.CommonConstants;
+import org.apache.pinot.spi.utils.CommonConstants.Segment.Realtime.Status;
 import org.apache.pinot.spi.utils.builder.TableNameBuilder;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
@@ -185,6 +189,22 @@ public class ZKOperator {
   public void completeReingestedSegmentOperations(String realtimeTableName, SegmentMetadata segmentMetadata,
       URI finalSegmentLocationURI, String sourceDownloadURIStr, String segmentDownloadURIStr, long segmentSizeInBytes)
       throws Exception {
+    completeReingestedSegmentOperations(realtimeTableName, segmentMetadata, finalSegmentLocationURI,
+        sourceDownloadURIStr, segmentDownloadURIStr, segmentSizeInBytes, null, null);
+  }
+
+  public void completeReingestedSegmentOperations(String realtimeTableName, SegmentMetadata segmentMetadata,
+      URI finalSegmentLocationURI, String sourceDownloadURIStr, String segmentDownloadURIStr, File metadataTar,
+      @Nullable String replicateIncarnation)
+      throws Exception {
+    completeReingestedSegmentOperations(realtimeTableName, segmentMetadata, finalSegmentLocationURI,
+        sourceDownloadURIStr, segmentDownloadURIStr, -1, metadataTar, replicateIncarnation);
+  }
+
+  private void completeReingestedSegmentOperations(String realtimeTableName, SegmentMetadata segmentMetadata,
+      URI finalSegmentLocationURI, String sourceDownloadURIStr, String segmentDownloadURIStr, long segmentSizeInBytes,
+      @Nullable File metadataTar, @Nullable String replicateIncarnation)
+      throws Exception {
     String segmentName = segmentMetadata.getName();
     ZNRecord segmentMetadataZNRecord =
         _pinotHelixResourceManager.getSegmentMetadataZnRecord(realtimeTableName, segmentName);
@@ -194,14 +214,26 @@ public class ZKOperator {
     }
     int expectedVersion = segmentMetadataZNRecord.getVersion();
     SegmentZKMetadata segmentZKMetadata = new SegmentZKMetadata(segmentMetadataZNRecord);
-    if (segmentZKMetadata.getStatus() != CommonConstants.Segment.Realtime.Status.COMMITTING) {
+    if (segmentZKMetadata.isReplicateMode()) {
+      completeReplicateReplay(realtimeTableName, segmentMetadata, segmentZKMetadata, expectedVersion,
+          finalSegmentLocationURI, URIUtils.getUri(sourceDownloadURIStr), metadataTar, replicateIncarnation);
+      return;
+    }
+    if (replicateIncarnation != null) {
+      throw staleReplay(segmentName);
+    }
+    if (segmentZKMetadata.getStatus() != Status.COMMITTING) {
       throw new ControllerApplicationException(LOGGER,
           "Reingested segment: " + segmentName + " must be in COMMITTING status, but found: "
               + segmentZKMetadata.getStatus(), Response.Status.CONFLICT);
     }
 
     // Copy the segment to the final location
-    copyFromSegmentURIToDeepStore(new URI(sourceDownloadURIStr), finalSegmentLocationURI);
+    URI sourceDownloadURI = new URI(sourceDownloadURIStr);
+    if (segmentSizeInBytes < 0 && metadataTar != null) {
+      segmentSizeInBytes = getSegmentSize(sourceDownloadURI);
+    }
+    copyFromSegmentURIToDeepStore(sourceDownloadURI, finalSegmentLocationURI);
     LOGGER.info("Copied reingested segment: {} of table: {} to final location: {}", segmentName, realtimeTableName,
         finalSegmentLocationURI);
 
@@ -218,6 +250,93 @@ public class ZKOperator {
 
     // Send a message to servers hosting the table to reset the segment
     _pinotHelixResourceManager.resetSegment(realtimeTableName, segmentName, null);
+  }
+
+  private void completeReplicateReplay(String realtimeTableName, SegmentMetadata artifact, SegmentZKMetadata metadata,
+      int expectedVersion, URI logicalArtifact, URI stagedArtifact, @Nullable File metadataTar,
+      @Nullable String replicateIncarnation)
+      throws Exception {
+    String segmentName = metadata.getSegmentName();
+    if (replicateIncarnation == null || !replicateIncarnation.equals(metadata.getReplicateIncarnation())) {
+      throw staleReplay(segmentName);
+    }
+    validateReplayRange(metadata, artifact);
+    if (metadata.getStatus() == Status.DONE && metadata.getCrc() == artifact.getCrc()
+        && StringUtils.isNotBlank(metadata.getDownloadUrl())) {
+      return;
+    }
+    if (metadata.getStatus() != Status.COMMITTING || StringUtils.isNotBlank(metadata.getDownloadUrl())
+        || metadataTar == null) {
+      throw staleReplay(segmentName);
+    }
+
+    String stagedName = SegmentArtifactUtils.getArtifactFileName(stagedArtifact);
+    if (!stagedName.startsWith(SegmentCompletionUtils.getTmpSegmentNamePrefix(segmentName))
+        || !SegmentCompletionUtils.isTmpFile(stagedName)
+        || !logicalArtifact.resolve(URIUtils.encode(stagedName)).normalize().equals(stagedArtifact.normalize())) {
+      throw new ControllerApplicationException(LOGGER, "Invalid staged replay artifact", Response.Status.BAD_REQUEST);
+    }
+
+    // Normal End and replay can overlap. Neither writes to the other attempt's physical path.
+    URI attempt = SegmentArtifactUtils.createAttemptUri(logicalArtifact, true);
+    long segmentSize;
+    try (PinotFS fs = PinotFSFactory.create(attempt.getScheme())) {
+      Preconditions.checkState(fs.copy(stagedArtifact, attempt), "Failed to stage replay for %s", segmentName);
+      segmentSize = fs.length(attempt);
+      fs.copyFromLocalFile(metadataTar, URI.create(attempt + Constants.METADATA_TAR_GZ_FILE_EXT));
+    }
+    ZNRecord latest = _pinotHelixResourceManager.getSegmentMetadataZnRecord(realtimeTableName, segmentName);
+    if (latest == null || latest.getVersion() != expectedVersion) {
+      throw staleReplay(segmentName);
+    }
+    SegmentZKMetadata current = new SegmentZKMetadata(latest);
+    if (!current.isReplicateMode() || !replicateIncarnation.equals(current.getReplicateIncarnation())
+        || current.getStatus() != Status.COMMITTING || StringUtils.isNotBlank(current.getDownloadUrl())) {
+      throw staleReplay(segmentName);
+    }
+    validateReplayRange(current, artifact);
+
+    String downloadUrl = attempt.toString();
+    if (CommonConstants.Segment.LOCAL_SEGMENT_SCHEME.equalsIgnoreCase(attempt.getScheme())) {
+      downloadUrl = URIUtils.constructDownloadUrl(_controllerConf.generateVipUrl(),
+          TableNameBuilder.extractRawTableName(realtimeTableName), SegmentArtifactUtils.getArtifactFileName(attempt));
+    }
+    Map<String, String> artifactCustomMap = artifact.getCustomMap();
+    current.setCustomMap(artifactCustomMap != null ? new HashMap<>(artifactCustomMap) : null);
+    SegmentZKMetadataUtils.updateCommittingSegmentZKMetadata(realtimeTableName, current, artifact, downloadUrl,
+        segmentSize, current.getEndOffset());
+    current.setReplicateFanoutPending(true);
+    if (!_pinotHelixResourceManager.updateZkMetadata(realtimeTableName, current, expectedVersion)) {
+      throw staleReplay(segmentName);
+    }
+    // The durable pending flag allows reconciliation to finish placement even if notification fails.
+    try {
+      _pinotHelixResourceManager.sendSegmentRefreshMessage(realtimeTableName, segmentName, true, true);
+    } catch (RuntimeException e) {
+      LOGGER.warn("Could not refresh published replay for segment {}", segmentName, e);
+    }
+  }
+
+  private static void validateReplayRange(SegmentZKMetadata metadata, SegmentMetadata artifact) {
+    try {
+      SegmentArtifactUtils.validateRange(metadata, artifact, metadata.getEndOffset());
+    } catch (IllegalArgumentException e) {
+      throw staleReplay(metadata.getSegmentName());
+    }
+  }
+
+  private static ControllerApplicationException staleReplay(String segmentName) {
+    return new ControllerApplicationException(LOGGER, "Replay no longer matches segment " + segmentName,
+        Response.Status.CONFLICT);
+  }
+
+  private static long getSegmentSize(URI source) {
+    try (PinotFS fs = PinotFSFactory.create(source.getScheme())) {
+      return fs.length(source);
+    } catch (Exception e) {
+      LOGGER.warn("Could not fetch segment size for metadata push", e);
+      return -1;
+    }
   }
 
   /// Returns `true` when the segment should be processed as new segment.

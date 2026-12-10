@@ -1143,6 +1143,32 @@ public class TablesResource {
     return segmentDownloadUrl.toString();
   }
 
+  @POST
+  @Path("tables/{tableNameWithType}/segments/{segmentName}/ensureReplicateConsumer")
+  @Produces(MediaType.TEXT_PLAIN)
+  @ApiOperation("Idempotently install the assigned replicate-mode consuming generation")
+  @Authorize(targetType = TargetType.TABLE, paramName = "tableNameWithType", action = Actions.Table.RELOAD_SEGMENT)
+  public String ensureReplicateConsumer(@PathParam("tableNameWithType") String tableNameWithType,
+      @PathParam("segmentName") @Encoded String encodedSegmentName, @QueryParam("expectedFence") String expectedFence,
+      @Context HttpHeaders headers)
+      throws Exception {
+    tableNameWithType = DatabaseUtils.translateTableName(tableNameWithType, headers);
+    String segmentName = URIUtils.decode(encodedSegmentName);
+    LLCSegmentName name = LLCSegmentName.of(segmentName);
+    if (expectedFence == null || expectedFence.isBlank() || name == null
+        || !TableNameBuilder.REALTIME.tableNameWithType(name.getTableName()).equals(tableNameWithType)) {
+      throw new BadRequestException("A realtime LLC segment and its expected owner fence are required");
+    }
+    TableDataManager table = ServerResourceUtils.checkGetTableDataManager(_serverInstance, tableNameWithType);
+    if (!(table instanceof RealtimeTableDataManager realtime)) {
+      throw new BadRequestException("A realtime table is required");
+    }
+    if (!realtime.ensureReplicateConsumer(segmentName, expectedFence)) {
+      throw new WebApplicationException("The consuming assignment or owner fence changed", Response.Status.CONFLICT);
+    }
+    return expectedFence;
+  }
+
   @GET
   @Path("tables/{realtimeTableName}/consumingSegmentsInfo")
   @Produces(MediaType.APPLICATION_JSON)

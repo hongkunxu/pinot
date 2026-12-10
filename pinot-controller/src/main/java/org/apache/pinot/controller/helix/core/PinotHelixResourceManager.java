@@ -98,6 +98,7 @@ import org.apache.pinot.common.assignment.InstanceAssignmentConfigUtils;
 import org.apache.pinot.common.assignment.InstancePartitions;
 import org.apache.pinot.common.assignment.InstancePartitionsUtils;
 import org.apache.pinot.common.assignment.PartitionAssignmentUtils;
+import org.apache.pinot.common.assignment.ReplicateModeAssignmentUtils;
 import org.apache.pinot.common.auth.AuthProviderUtils;
 import org.apache.pinot.common.config.provider.TableCache;
 import org.apache.pinot.common.config.provider.ZkTableCache;
@@ -144,6 +145,7 @@ import org.apache.pinot.common.utils.config.InstanceUtils;
 import org.apache.pinot.common.utils.config.TagNameUtils;
 import org.apache.pinot.common.utils.config.TierConfigUtils;
 import org.apache.pinot.common.utils.helix.HelixHelper;
+import org.apache.pinot.common.utils.helix.IdealStateGroupCommit;
 import org.apache.pinot.common.utils.helix.PinotHelixPropertyStoreZnRecordProvider;
 import org.apache.pinot.common.utils.helix.ZkMultiWriteBuilder;
 import org.apache.pinot.controller.ControllerConf;
@@ -215,8 +217,10 @@ import org.apache.pinot.spi.utils.TimeUtils;
 import org.apache.pinot.spi.utils.builder.TableNameBuilder;
 import org.apache.pinot.spi.utils.retry.RetryPolicies;
 import org.apache.pinot.spi.utils.retry.RetryPolicy;
+import org.apache.zookeeper.CreateMode;
 import org.apache.zookeeper.KeeperException;
 import org.apache.zookeeper.Op;
+import org.apache.zookeeper.ZooDefs;
 import org.apache.zookeeper.data.Stat;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
@@ -426,7 +430,8 @@ public class PinotHelixResourceManager {
   protected SegmentDeletionManager createSegmentDeletionManager(String dataDir, HelixAdmin helixAdmin,
       String helixClusterName, ZkHelixPropertyStore<ZNRecord> propertyStore, int deletedSegmentsRetentionInDays) {
     return new SegmentDeletionManager(dataDir, helixAdmin, helixClusterName, propertyStore,
-        deletedSegmentsRetentionInDays, _controllerConf != null && _controllerConf.isDeletedSegmentsPreserveMetadata());
+        deletedSegmentsRetentionInDays, _controllerConf != null && _controllerConf.isDeletedSegmentsPreserveMetadata(),
+        _controllerConf != null ? _controllerConf.generateVipUrl() : null);
   }
 
   /// Get the Helix manager.
@@ -1534,7 +1539,9 @@ public class PinotHelixResourceManager {
         }
       }
       // The instances of the partition assignment are in use although they might host no segment
-      if (CollectionUtils.containsAny(taggedInstances, PartitionAssignmentUtils.getAllInstances(tableIdealState))) {
+      if (CollectionUtils.containsAny(taggedInstances, PartitionAssignmentUtils.getAllInstances(tableIdealState))
+          || CollectionUtils.containsAny(taggedInstances,
+              ReplicateModeAssignmentUtils.getAllInstances(tableIdealState))) {
         return false;
       }
     }
@@ -2294,6 +2301,63 @@ public class PinotHelixResourceManager {
     }
   }
 
+  /// Reads the IdealState and ZooKeeper version used by the realtime segment ownership transaction.
+  public IdealState readRealtimeIdealState(String tableNameWithType, Stat stat) {
+    String path = PropertyPathBuilder.idealState(_helixClusterName, tableNameWithType);
+    ZNRecord record = getOrBuildMultiWriteZkClient().readData(path, stat);
+    Preconditions.checkState(record != null, "Missing IdealState for table: %s", tableNameWithType);
+    return new IdealState(record);
+  }
+
+  /// Atomically updates an LLC segment and its assignment, optionally creating its successor.
+  /// Returns false when a conflicting write wins. The caller must re-read and reauthorize before retrying.
+  public boolean updateRealtimeSegmentAndIdealState(String tableNameWithType, SegmentZKMetadata segment,
+      int segmentVersion, IdealState idealState, int idealStateVersion, @Nullable SegmentZKMetadata successor) {
+    return writeRealtimeSegmentAndIdealState(tableNameWithType, segment, segmentVersion, idealState, idealStateVersion,
+        successor, true);
+  }
+
+  /// Updates recovery bookkeeping without changing the guarded segment's modification time.
+  public boolean updateRealtimeIdealStateIfSegmentUnchanged(String tableNameWithType, SegmentZKMetadata segment,
+      int segmentVersion, IdealState idealState, int idealStateVersion) {
+    return writeRealtimeSegmentAndIdealState(tableNameWithType, segment, segmentVersion, idealState, idealStateVersion,
+        null, false);
+  }
+
+  private boolean writeRealtimeSegmentAndIdealState(String tableNameWithType, SegmentZKMetadata segment,
+      int segmentVersion, IdealState idealState, int idealStateVersion, @Nullable SegmentZKMetadata successor,
+      boolean writeSegment) {
+    ZkClient client = getOrBuildMultiWriteZkClient();
+    String root = PropertyPathBuilder.propertyStore(_helixClusterName);
+    String segmentPath =
+        root + ZKMetadataProvider.constructPropertyStorePathForSegment(tableNameWithType, segment.getSegmentName());
+    String idealStatePath = PropertyPathBuilder.idealState(_helixClusterName, tableNameWithType);
+    IdealStateGroupCommit.prepareForWrite(idealState);
+    List<Op> operations = new ArrayList<>(3);
+    operations.add(writeSegment
+        ? Op.setData(segmentPath, client.serialize(segment.toZNRecord(), segmentPath), segmentVersion)
+        : Op.check(segmentPath, segmentVersion));
+    if (successor != null) {
+      String path =
+          root + ZKMetadataProvider.constructPropertyStorePathForSegment(tableNameWithType, successor.getSegmentName());
+      operations.add(
+          Op.create(path, client.serialize(successor.toZNRecord(), path), ZooDefs.Ids.OPEN_ACL_UNSAFE,
+              CreateMode.PERSISTENT));
+    }
+    operations.add(Op.setData(idealStatePath, client.serialize(idealState.getRecord(), idealStatePath),
+        idealStateVersion));
+    try {
+      client.multi(operations);
+      return true;
+    } catch (ZkException e) {
+      if (e.getCause() instanceof KeeperException.BadVersionException
+          || e.getCause() instanceof KeeperException.NodeExistsException) {
+        return false;
+      }
+      throw e;
+    }
+  }
+
   /// Removes the ZK metadata of the given segments that are IN_PROGRESS and not in the IdealState of the table, i.e.
   /// new consuming segments that were not added to the IdealState, and returns the segments whose ZK metadata was
   /// removed.
@@ -2722,15 +2786,11 @@ public class PinotHelixResourceManager {
     _helixDataAccessor.removeProperty(_keyBuilder.idealStates(tableNameWithType));
     LOGGER.info("Deleting table {}: Removed ideal state", tableNameWithType);
 
-    // Remove all stored segments for the table
+    // Remove conventional files in the original order. Immutable artifacts are removed after their metadata.
     Long retentionPeriodMs = retentionPeriod != null ? TimeUtils.convertPeriodToMillis(retentionPeriod) : null;
-    _segmentDeletionManager.removeSegmentsFromStoreInBatch(tableNameWithType,
+    _segmentDeletionManager.removeSegmentsForTableDrop(tableNameWithType,
         getSegmentsFromPropertyStore(tableNameWithType), retentionPeriodMs);
-    LOGGER.info("Deleting table {}: Removed stored segments", tableNameWithType);
-
-    // Remove segment metadata
-    ZKMetadataProvider.removeResourceSegmentsFromPropertyStore(_propertyStore, tableNameWithType);
-    LOGGER.info("Deleting table {}: Removed segment metadata", tableNameWithType);
+    LOGGER.info("Deleting table {}: Removed stored segments and segment metadata", tableNameWithType);
 
     // Remove COMMITTING segment list
     if (tableType == TableType.REALTIME) {
@@ -4274,14 +4334,15 @@ public class PinotHelixResourceManager {
 
   /// Returns whether the given instance is in the given IdealState: it is assigned a partition (a segment of a table),
   /// or it is in the partition assignment of a table (see [PartitionAssignmentUtils]), whose new segments are assigned
-  /// to the instances of their partition.
+  /// to the instances of their partition, or it is a replicate-mode follower candidate.
   private static boolean isInstanceInIdealState(IdealState idealState, String instanceName) {
     for (String partition : idealState.getPartitionSet()) {
       if (idealState.getInstanceSet(partition).contains(instanceName)) {
         return true;
       }
     }
-    return PartitionAssignmentUtils.getAllInstances(idealState).contains(instanceName);
+    return PartitionAssignmentUtils.getAllInstances(idealState).contains(instanceName)
+        || ReplicateModeAssignmentUtils.getAllInstances(idealState).contains(instanceName);
   }
 
   /// Restores previous tags for a drained minion instance if applicable.

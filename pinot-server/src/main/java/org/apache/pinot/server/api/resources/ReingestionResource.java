@@ -21,6 +21,9 @@ package org.apache.pinot.server.api.resources;
 import com.fasterxml.jackson.annotation.JsonCreator;
 import com.fasterxml.jackson.annotation.JsonProperty;
 import com.google.common.annotations.VisibleForTesting;
+import com.google.common.base.Throwables;
+import com.google.common.cache.Cache;
+import com.google.common.cache.CacheBuilder;
 import com.google.common.math.LongMath;
 import com.google.common.util.concurrent.ThreadFactoryBuilder;
 import io.swagger.annotations.Api;
@@ -35,17 +38,20 @@ import java.io.File;
 import java.time.Duration;
 import java.util.ArrayList;
 import java.util.List;
+import java.util.Objects;
 import java.util.UUID;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
 import java.util.concurrent.RejectedExecutionException;
 import java.util.function.BooleanSupplier;
+import javax.annotation.Nullable;
 import javax.annotation.PreDestroy;
 import javax.inject.Inject;
 import javax.inject.Singleton;
 import javax.ws.rs.Encoded;
 import javax.ws.rs.GET;
+import javax.ws.rs.HeaderParam;
 import javax.ws.rs.POST;
 import javax.ws.rs.Path;
 import javax.ws.rs.PathParam;
@@ -54,8 +60,10 @@ import javax.ws.rs.WebApplicationException;
 import javax.ws.rs.core.HttpHeaders;
 import javax.ws.rs.core.MediaType;
 import javax.ws.rs.core.Response;
+import org.apache.commons.lang3.StringUtils;
 import org.apache.pinot.common.metadata.segment.SegmentZKMetadata;
 import org.apache.pinot.common.metrics.ServerMeter;
+import org.apache.pinot.common.utils.FileUploadDownloadClient;
 import org.apache.pinot.common.utils.LLCSegmentName;
 import org.apache.pinot.common.utils.URIUtils;
 import org.apache.pinot.core.data.manager.realtime.RealtimeTableDataManager;
@@ -63,6 +71,7 @@ import org.apache.pinot.segment.local.realtime.writer.StatelessRealtimeSegmentWr
 import org.apache.pinot.segment.local.segment.index.loader.IndexLoadingConfig;
 import org.apache.pinot.server.realtime.ServerSegmentCompletionProtocolHandler;
 import org.apache.pinot.server.starter.ServerInstance;
+import org.apache.pinot.spi.stream.PermanentConsumerException;
 import org.apache.pinot.spi.utils.CommonConstants.Segment.Realtime.Status;
 import org.apache.pinot.spi.utils.builder.TableNameBuilder;
 import org.slf4j.Logger;
@@ -85,6 +94,7 @@ import static org.apache.pinot.spi.utils.CommonConstants.SWAGGER_AUTHORIZATION_K
 @Singleton
 public class ReingestionResource {
   private static final Logger LOGGER = LoggerFactory.getLogger(ReingestionResource.class);
+  private static final String REPLAY_INPUT_BLOCKED = "REPLAY_INPUT_BLOCKED";
 
   // TODO: Make them configurable
   @VisibleForTesting
@@ -97,6 +107,9 @@ public class ReingestionResource {
 
   // Tracks queued and running jobs by segment name, also preventing duplicate repairs
   private final ConcurrentHashMap<String, ReingestionJob> _runningJobs = new ConcurrentHashMap<>();
+  // The scheduler persists BLOCKED after reading this receipt. Bound the local cache so replaced tables do not leak.
+  private final Cache<String, Boolean> _blockedReplicateReplays =
+      CacheBuilder.newBuilder().maximumSize(1024).expireAfterWrite(Duration.ofHours(1)).build();
 
   @Inject
   private ServerInstance _serverInstance;
@@ -148,9 +161,12 @@ public class ReingestionResource {
       + "background.")
   @ApiResponses(value = {
       @ApiResponse(code = 200, message = "Success", response = ReingestionJob.class),
+      @ApiResponse(code = 422, message = "The frozen replay input is blocked"),
       @ApiResponse(code = 500, message = "Internal server error", response = ErrorInfo.class)
   })
-  public Response reingestSegment(@PathParam("segmentName") @Encoded String encodedSegmentName) {
+  public Response reingestSegment(@PathParam("segmentName") @Encoded String encodedSegmentName,
+      @HeaderParam(FileUploadDownloadClient.CustomHeaders.REPLICATE_SEGMENT_INCARNATION)
+      @Nullable String replicateIncarnation) {
     String segmentName = URIUtils.decode(encodedSegmentName);
     LOGGER.info("Re-ingesting segment: {}", segmentName);
 
@@ -177,8 +193,15 @@ public class ReingestionResource {
           Response.Status.NOT_FOUND);
     }
 
-    // Check if download url is present
-    if (segmentZKMetadata.getDownloadUrl() != null) {
+    if (!matchesReplicateReplay(segmentZKMetadata, replicateIncarnation)) {
+      throw new WebApplicationException("Re-ingestion request no longer matches the segment",
+          Response.Status.CONFLICT);
+    }
+    if (replicateIncarnation != null && _blockedReplicateReplays.getIfPresent(replicateIncarnation) != null) {
+      return blockedReplayResponse();
+    }
+
+    if (hasDownloadUrl(segmentZKMetadata)) {
       throw new WebApplicationException(
           "Download URL is already present for segment: " + segmentName + ". No need to re-ingest.",
           Response.Status.BAD_REQUEST);
@@ -187,6 +210,9 @@ public class ReingestionResource {
     // Grab start/end offsets
     String startOffsetStr = segmentZKMetadata.getStartOffset();
     String endOffsetStr = segmentZKMetadata.getEndOffset();
+    if (replicateIncarnation != null && (StringUtils.isBlank(startOffsetStr) || StringUtils.isBlank(endOffsetStr))) {
+      return blockedReplayResponse();
+    }
     if (startOffsetStr == null || endOffsetStr == null) {
       throw new WebApplicationException("Null start/end offset for segment: " + segmentName,
           Response.Status.INTERNAL_SERVER_ERROR);
@@ -205,8 +231,12 @@ public class ReingestionResource {
     try {
       _reingestionExecutor.submit(() -> {
         try {
-          doReingestSegment(realtimeTableName, segmentName);
+          doReingestSegment(realtimeTableName, segmentName, replicateIncarnation);
         } catch (Exception e) {
+          if (replicateIncarnation != null
+              && Throwables.getCausalChain(e).stream().anyMatch(PermanentConsumerException.class::isInstance)) {
+            _blockedReplicateReplays.put(replicateIncarnation, true);
+          }
           LOGGER.error("Error during async re-ingestion for job {} (segment={})", jobId, segmentName, e);
           _serverInstance.getServerMetrics()
               .addMeteredTableValue(realtimeTableName, ServerMeter.SEGMENT_REINGESTION_FAILURE, 1);
@@ -224,6 +254,15 @@ public class ReingestionResource {
     return Response.ok(job).build();
   }
 
+  @VisibleForTesting
+  public Response reingestSegment(String encodedSegmentName) {
+    return reingestSegment(encodedSegmentName, null);
+  }
+
+  private static Response blockedReplayResponse() {
+    return Response.status(422).entity(REPLAY_INPUT_BLOCKED).type(MediaType.TEXT_PLAIN).build();
+  }
+
   /// Stops the re-ingestion jobs when the admin API stops. Running jobs are interrupted, and fail and clean up their
   /// segment. Jobs waiting for a re-ingestion thread are dropped.
   @PreDestroy
@@ -232,7 +271,7 @@ public class ReingestionResource {
     LOGGER.info("Stopped re-ingestion executor, dropped {} jobs waiting for a re-ingestion thread", numDroppedJobs);
   }
 
-  private void doReingestSegment(String realtimeTableName, String segmentName)
+  private void doReingestSegment(String realtimeTableName, String segmentName, @Nullable String replicateIncarnation)
       throws Exception {
     // The table or segment may have been removed or repaired on another replica while this job was queued.
     RealtimeTableDataManager tableDataManager =
@@ -252,12 +291,13 @@ public class ReingestionResource {
       LOGGER.warn("Skipping re-ingestion of segment: {} because its metadata no longer exists", segmentName);
       return;
     }
-    if (segmentZKMetadata.getStatus() != Status.COMMITTING) {
+    if (segmentZKMetadata.getStatus() != Status.COMMITTING
+        || !matchesReplicateReplay(segmentZKMetadata, replicateIncarnation)) {
       LOGGER.warn("Skipping re-ingestion of segment: {} because its status is {} (expected COMMITTING)", segmentName,
           segmentZKMetadata.getStatus());
       return;
     }
-    if (segmentZKMetadata.getDownloadUrl() != null) {
+    if (hasDownloadUrl(segmentZKMetadata)) {
       LOGGER.warn("Skipping re-ingestion of segment: {} because its download URL is already present", segmentName);
       return;
     }
@@ -281,10 +321,35 @@ public class ReingestionResource {
 
       ServerSegmentCompletionProtocolHandler protocolHandler =
           new ServerSegmentCompletionProtocolHandler(_serverInstance.getServerMetrics(), realtimeTableName);
-      protocolHandler.uploadReingestedSegment(segmentName, indexLoadingConfig.getSegmentStoreURI(), segmentTarFile);
+      if (replicateIncarnation != null) {
+        SegmentZKMetadata latest = tableDataManager.fetchZKMetadataNullable(segmentName);
+        if (tableDataManager.isShutDown() || latest == null || !matchesReplicateReplay(latest, replicateIncarnation)
+            || hasDownloadUrl(latest) || !Objects.equals(segmentZKMetadata.getStartOffset(), latest.getStartOffset())
+            || !Objects.equals(segmentZKMetadata.getEndOffset(), latest.getEndOffset())) {
+          LOGGER.info("Skipping superseded replay for segment {}", segmentName);
+          return;
+        }
+        protocolHandler.uploadReingestedSegment(segmentName, indexLoadingConfig.getSegmentStoreURI(), segmentTarFile,
+            replicateIncarnation);
+      } else {
+        protocolHandler.uploadReingestedSegment(segmentName, indexLoadingConfig.getSegmentStoreURI(), segmentTarFile);
+      }
 
       LOGGER.info("Re-ingested segment {} uploaded successfully", segmentName);
     }
+  }
+
+  private static boolean matchesReplicateReplay(SegmentZKMetadata metadata, @Nullable String replicateIncarnation) {
+    if (!metadata.isReplicateMode()) {
+      return replicateIncarnation == null;
+    }
+    return replicateIncarnation != null && replicateIncarnation.equals(metadata.getReplicateIncarnation())
+        && metadata.getStatus() == Status.COMMITTING;
+  }
+
+  private static boolean hasDownloadUrl(SegmentZKMetadata metadata) {
+    return metadata.isReplicateMode() ? StringUtils.isNotBlank(metadata.getDownloadUrl())
+        : metadata.getDownloadUrl() != null;
   }
 
   @VisibleForTesting

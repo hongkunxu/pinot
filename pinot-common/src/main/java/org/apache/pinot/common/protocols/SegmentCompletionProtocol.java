@@ -128,6 +128,7 @@ public class SegmentCompletionProtocol {
   public static final String PARAM_SEGMENT_NAME = "name";
   public static final String PARAM_STREAM_PARTITION_MSG_OFFSET = "streamPartitionMsgOffset";
   public static final String PARAM_INSTANCE_ID = "instance";
+  public static final String PARAM_REPLICATE_FENCE = "replicateFence";
   public static final String PARAM_MEMORY_USED_BYTES = "memoryUsedBytes";
   public static final String PARAM_SEGMENT_SIZE_BYTES = "segmentSizeBytes";
   public static final String PARAM_REASON = "reason";
@@ -257,6 +258,9 @@ public class SegmentCompletionProtocol {
       Map<String, String> params = new HashMap<>();
       params.put(PARAM_SEGMENT_NAME, _params.getSegmentName());
       params.put(PARAM_INSTANCE_ID, _params.getInstanceId());
+      if (_params.getReplicateFence() != null) {
+        params.put(PARAM_REPLICATE_FENCE, _params.getReplicateFence());
+      }
       if (_params.getReason() != null) {
         params.put(PARAM_REASON, _params.getReason());
       }
@@ -297,6 +301,8 @@ public class SegmentCompletionProtocol {
       private String _segmentName;
       private String _instanceId;
       @Nullable
+      private String _replicateFence;
+      @Nullable
       private String _reason;
       @Nullable
       private ReasonCode _reasonCode;
@@ -329,6 +335,7 @@ public class SegmentCompletionProtocol {
       public Params(Params params) {
         _segmentName = params.getSegmentName();
         _instanceId = params.getInstanceId();
+        _replicateFence = params.getReplicateFence();
         _numRows = params.getNumRows();
         _buildTimeMillis = params.getBuildTimeMillis();
         _waitTimeMillis = params.getWaitTimeMillis();
@@ -350,6 +357,16 @@ public class SegmentCompletionProtocol {
       public Params withInstanceId(String instanceId) {
         _instanceId = instanceId;
         return this;
+      }
+
+      public Params withReplicateFence(@Nullable String replicateFence) {
+        _replicateFence = replicateFence;
+        return this;
+      }
+
+      @Nullable
+      public String getReplicateFence() {
+        return _replicateFence;
       }
 
       public Params withReason(@Nullable String reason) {

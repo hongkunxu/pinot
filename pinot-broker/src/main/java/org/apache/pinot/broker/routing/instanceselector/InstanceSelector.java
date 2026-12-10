@@ -61,6 +61,11 @@ public interface InstanceSelector {
   /// [org.apache.pinot.broker.routing.segmentpreselector.SegmentPreSelector]).
   void onAssignmentChange(IdealState idealState, ExternalView externalView, Set<String> onlineSegments);
 
+  /// Returns whether a later routing refresh should retry unresolved segment metadata even if IS and EV are unchanged.
+  default boolean hasPendingSegmentMetadata() {
+    return false;
+  }
+
   /// Selects the server instances for the given segments queried by the given broker request, returns the segments to
   /// query on each selected server instance and the unavailable segments (no enabled instance or all enabled instances
   /// are in ERROR state).

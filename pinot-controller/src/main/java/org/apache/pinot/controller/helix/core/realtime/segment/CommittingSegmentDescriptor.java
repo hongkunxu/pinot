@@ -33,6 +33,8 @@ public class CommittingSegmentDescriptor {
   private String _metadataTarLocation;
   private SegmentMetadataImpl _segmentMetadata;
   private String _stopReason;
+  private String _instanceId;
+  private String _replicateFence;
   private int _preCommitRowCount;
 
   public static CommittingSegmentDescriptor fromSegmentCompletionReqParams(
@@ -43,6 +45,8 @@ public class CommittingSegmentDescriptor {
     committingSegmentDescriptor.setSegmentLocation(reqParams.getSegmentLocation());
     committingSegmentDescriptor.setMetadataTarLocation(reqParams.getMetadataTarLocation());
     committingSegmentDescriptor.setStopReason(reqParams.getReason());
+    committingSegmentDescriptor._instanceId = reqParams.getInstanceId();
+    committingSegmentDescriptor._replicateFence = reqParams.getReplicateFence();
     // Capture pre-commit row count from the request (for commit time compaction awareness)
     committingSegmentDescriptor.setPreCommitRowCount(reqParams.getNumRows());
 
@@ -114,6 +118,16 @@ public class CommittingSegmentDescriptor {
 
   public void setStopReason(String stopReason) {
     _stopReason = stopReason;
+  }
+
+  @Nullable
+  public String getInstanceId() {
+    return _instanceId;
+  }
+
+  @Nullable
+  public String getReplicateFence() {
+    return _replicateFence;
   }
 
   public int getPreCommitRowCount() {

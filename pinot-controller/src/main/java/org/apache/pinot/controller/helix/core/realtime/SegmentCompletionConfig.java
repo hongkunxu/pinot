@@ -27,12 +27,17 @@ import org.apache.pinot.spi.utils.CommonConstants;
 public class SegmentCompletionConfig {
   public static final String FSM_SCHEME =
       CommonConstants.Controller.PREFIX_OF_PINOT_CONTROLLER_SEGMENT_COMPLETION + ".fsm.scheme.";
-  public static final String DEFAULT_FSM_SCHEME_KEY =
-      CommonConstants.Controller.PREFIX_OF_PINOT_CONTROLLER_SEGMENT_COMPLETION + ".fsm.scheme.default";
-  public static final String DEFAULT_PAUSELESS_FSM_SCHEME_KEY =
-      CommonConstants.Controller.PREFIX_OF_PINOT_CONTROLLER_SEGMENT_COMPLETION + ".fsm.scheme.pauseless";
+  public static final String BLOCKING_FSM_SCHEME = "blocking";
+  public static final String PAUSELESS_FSM_SCHEME = "pauseless";
+  public static final String BLOCKING_REPLICATE_FSM_SCHEME = "blocking.replicate";
+  public static final String PAUSELESS_REPLICATE_FSM_SCHEME = "pauseless.replicate";
+
+  /// Legacy name for the Blocking scheme.
   public static final String DEFAULT_FSM_SCHEME = "default";
-  public static final String DEFAULT_PAUSELESS_FSM_SCHEME = "pauseless";
+  public static final String DEFAULT_PAUSELESS_FSM_SCHEME = PAUSELESS_FSM_SCHEME;
+  public static final String DEFAULT_FSM_SCHEME_KEY = FSM_SCHEME + DEFAULT_FSM_SCHEME;
+  public static final String DEFAULT_PAUSELESS_FSM_SCHEME_KEY = FSM_SCHEME + PAUSELESS_FSM_SCHEME;
+
   private final Map<String, String> _fsmSchemes = new HashMap<>();
 
   public SegmentCompletionConfig(PinotConfiguration configuration) {
@@ -52,10 +57,10 @@ public class SegmentCompletionConfig {
   }
 
   public String getDefaultFsmScheme() {
-    return DEFAULT_FSM_SCHEME;
+    return BLOCKING_FSM_SCHEME;
   }
 
   public String getDefaultPauselessFsmScheme() {
-    return DEFAULT_PAUSELESS_FSM_SCHEME;
+    return PAUSELESS_FSM_SCHEME;
   }
 }

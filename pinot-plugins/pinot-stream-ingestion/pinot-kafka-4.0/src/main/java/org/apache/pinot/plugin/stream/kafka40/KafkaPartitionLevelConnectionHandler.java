@@ -72,11 +72,21 @@ public abstract class KafkaPartitionLevelConnectionHandler {
 
   public KafkaPartitionLevelConnectionHandler(String clientId, StreamConfig streamConfig, int partition,
       @Nullable RetryPolicy retryPolicy) {
+    this(clientId, streamConfig, partition, retryPolicy, false);
+  }
+
+  protected KafkaPartitionLevelConnectionHandler(String clientId, StreamConfig streamConfig, int partition,
+      @Nullable RetryPolicy retryPolicy, boolean strictReplay) {
     _config = new KafkaPartitionLevelStreamConfig(streamConfig);
     _clientId = clientId;
     _partition = partition;
     _topic = _config.getKafkaTopicName();
     _consumerProp = buildProperties(streamConfig);
+    if (strictReplay) {
+      _consumerProp.put(ConsumerConfig.AUTO_OFFSET_RESET_CONFIG, "none");
+      _consumerProp.put(ConsumerConfig.ALLOW_AUTO_CREATE_TOPICS_CONFIG, "false");
+      _consumerProp.put(ConsumerConfig.ENABLE_AUTO_COMMIT_CONFIG, "false");
+    }
     KafkaSSLUtils.initSSL(_consumerProp);
     if (retryPolicy == null) {
       _consumer = createConsumer(_consumerProp);

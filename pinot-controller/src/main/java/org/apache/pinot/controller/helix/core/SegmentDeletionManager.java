@@ -28,6 +28,7 @@ import java.time.format.DateTimeFormatter;
 import java.util.ArrayList;
 import java.util.Collection;
 import java.util.HashSet;
+import java.util.LinkedHashMap;
 import java.util.LinkedHashSet;
 import java.util.List;
 import java.util.Map;
@@ -41,6 +42,7 @@ import java.util.concurrent.TimeUnit;
 import java.util.concurrent.TimeoutException;
 import javax.annotation.Nullable;
 import org.apache.commons.lang3.StringUtils;
+import org.apache.commons.lang3.Strings;
 import org.apache.helix.AccessOption;
 import org.apache.helix.HelixAdmin;
 import org.apache.helix.model.ExternalView;
@@ -49,20 +51,25 @@ import org.apache.helix.store.zk.ZkHelixPropertyStore;
 import org.apache.helix.zookeeper.datamodel.ZNRecord;
 import org.apache.pinot.common.metadata.ZKMetadataProvider;
 import org.apache.pinot.common.metadata.segment.SegmentZKMetadata;
+import org.apache.pinot.common.utils.LLCSegmentName;
 import org.apache.pinot.common.utils.TarCompressionUtils;
 import org.apache.pinot.common.utils.URIUtils;
 import org.apache.pinot.controller.LeadControllerManager;
+import org.apache.pinot.controller.util.SegmentArtifactUtils;
 import org.apache.pinot.core.segment.processing.lifecycle.PinotSegmentLifecycleEventListenerManager;
 import org.apache.pinot.core.segment.processing.lifecycle.impl.SegmentDeletionEventDetails;
 import org.apache.pinot.materializedview.consistency.MaterializedViewConsistencyManager;
 import org.apache.pinot.segment.local.utils.SegmentPushUtils;
 import org.apache.pinot.spi.config.table.SegmentsValidationAndRetentionConfig;
 import org.apache.pinot.spi.config.table.TableConfig;
+import org.apache.pinot.spi.config.table.TableType;
 import org.apache.pinot.spi.filesystem.FileMetadata;
 import org.apache.pinot.spi.filesystem.PinotFS;
 import org.apache.pinot.spi.filesystem.PinotFSFactory;
+import org.apache.pinot.spi.ingestion.batch.spec.Constants;
 import org.apache.pinot.spi.utils.TimeUtils;
 import org.apache.pinot.spi.utils.builder.TableNameBuilder;
+import org.apache.zookeeper.data.Stat;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 
@@ -99,21 +106,31 @@ public class SegmentDeletionManager {
   private final ZkHelixPropertyStore<ZNRecord> _propertyStore;
   private final long _defaultDeletedSegmentsRetentionMs;
   private final boolean _preserveDeletedSegmentMetadata;
+  @Nullable
+  private final String _controllerVipUrl;
   private volatile MaterializedViewConsistencyManager _materializedViewConsistencyManager;
 
   public SegmentDeletionManager(String dataDir, HelixAdmin helixAdmin, String helixClusterName,
       ZkHelixPropertyStore<ZNRecord> propertyStore, int deletedSegmentsRetentionInDays) {
-    this(dataDir, helixAdmin, helixClusterName, propertyStore, deletedSegmentsRetentionInDays, false);
+    this(dataDir, helixAdmin, helixClusterName, propertyStore, deletedSegmentsRetentionInDays, false, null);
   }
 
   public SegmentDeletionManager(String dataDir, HelixAdmin helixAdmin, String helixClusterName,
       ZkHelixPropertyStore<ZNRecord> propertyStore, int deletedSegmentsRetentionInDays,
       boolean preserveDeletedSegmentMetadata) {
+    this(dataDir, helixAdmin, helixClusterName, propertyStore, deletedSegmentsRetentionInDays,
+        preserveDeletedSegmentMetadata, null);
+  }
+
+  public SegmentDeletionManager(String dataDir, HelixAdmin helixAdmin, String helixClusterName,
+      ZkHelixPropertyStore<ZNRecord> propertyStore, int deletedSegmentsRetentionInDays,
+      boolean preserveDeletedSegmentMetadata, @Nullable String controllerVipUrl) {
     _dataDir = dataDir;
     _helixAdmin = helixAdmin;
     _helixClusterName = helixClusterName;
     _propertyStore = propertyStore;
     _defaultDeletedSegmentsRetentionMs = TimeUnit.DAYS.toMillis(deletedSegmentsRetentionInDays);
+    _controllerVipUrl = controllerVipUrl;
 
     _executorService = Executors.newSingleThreadScheduledExecutor(new ThreadFactory() {
       @Override
@@ -213,12 +230,25 @@ public class SegmentDeletionManager {
       PinotSegmentLifecycleEventListenerManager.getInstance()
           .notifyListeners(new SegmentDeletionEventDetails(tableName, segmentsToDelete));
 
+      // Immutable commit/replay files have a different name from the logical segment. Capture their selected URI
+      // before deleting the only durable pointer to them. Unselected attempts are handled by orphan retention.
+      Map<String, URI> selectedArtifacts = getSelectedArtifacts(tableName, segmentsToDelete, false);
       deletedSegments = deleteSegmentsFromPropertyStore(tableName, segmentsToDelete);
 
       // Best effort remove segments from deep store.
       // If this fails (e.g. controller crashes, deep store unavailable), future runs of RetentionManager
       // will attempt to delete orphan deep store entries. Check getSegmentsToDeleteFromDeepstore()
-      removeSegmentsFromStoreInBatch(tableName, deletedSegments, deletedSegmentsRetentionMs);
+      selectedArtifacts.keySet().retainAll(deletedSegments);
+      if (selectedArtifacts.isEmpty()) {
+        removeSegmentsFromStoreInBatch(tableName, deletedSegments, deletedSegmentsRetentionMs);
+      } else {
+        Set<String> conventionalSegments = new LinkedHashSet<>(deletedSegments);
+        conventionalSegments.removeAll(selectedArtifacts.keySet());
+        if (!conventionalSegments.isEmpty()) {
+          removeSegmentsFromStoreInBatch(tableName, conventionalSegments, deletedSegmentsRetentionMs);
+        }
+        removeSegmentFilesFromStoreInBatch(tableName, selectedArtifacts, deletedSegmentsRetentionMs);
+      }
     }
 
     Set<String> segmentsToRetryLater = new HashSet<>(segmentIds);
@@ -310,6 +340,76 @@ public class SegmentDeletionManager {
       return;
     }
 
+    String rawTableName = TableNameBuilder.extractRawTableName(tableNameWithType);
+    Map<String, URI> segmentFiles = new LinkedHashMap<>();
+    for (String segmentId : segments) {
+      URI fileToDelete = getFileToDeleteURI(rawTableName, segmentId);
+      if (fileToDelete != null) {
+        segmentFiles.put(segmentId, fileToDelete);
+      }
+    }
+    removeSegmentFilesFromStoreInBatch(tableNameWithType, segmentFiles, deletedSegmentsRetentionMs);
+  }
+
+  /// Captures immutable references before removing metadata. An artifact can be archived or deleted only after
+  /// the live reference check can confirm that neither typed table still points to it.
+  public void removeSegmentsForTableDrop(String tableNameWithType, Collection<String> segments,
+      @Nullable Long deletedSegmentsRetentionMs) {
+    Map<String, URI> selectedArtifacts = getSelectedArtifacts(tableNameWithType, segments, true);
+    if (selectedArtifacts.isEmpty()) {
+      removeSegmentsFromStoreInBatch(tableNameWithType, segments, deletedSegmentsRetentionMs);
+    } else {
+      Set<String> conventionalSegments = new LinkedHashSet<>(segments);
+      conventionalSegments.removeAll(selectedArtifacts.keySet());
+      if (!conventionalSegments.isEmpty()) {
+        removeSegmentsFromStoreInBatch(tableNameWithType, conventionalSegments, deletedSegmentsRetentionMs);
+      }
+    }
+    ZKMetadataProvider.removeResourceSegmentsFromPropertyStore(_propertyStore, tableNameWithType);
+    Set<URI> uniqueArtifacts = new HashSet<>();
+    selectedArtifacts.values().removeIf(uri -> !uniqueArtifacts.add(uri.normalize()));
+    removeSegmentFilesFromStoreInBatch(tableNameWithType, selectedArtifacts, deletedSegmentsRetentionMs);
+  }
+
+  private Map<String, URI> getSelectedArtifacts(String tableNameWithType, Collection<String> segments,
+      boolean includeAliases) {
+    Map<String, URI> selectedArtifacts = new LinkedHashMap<>();
+    if (_dataDir == null || (!includeAliases && !TableNameBuilder.isRealtimeTableResource(tableNameWithType))) {
+      return selectedArtifacts;
+    }
+    List<String> candidateSegments = includeAliases ? new ArrayList<>(segments)
+        : segments.stream().filter(segmentId -> LLCSegmentName.of(segmentId) != null).toList();
+    if (candidateSegments.isEmpty()) {
+      return selectedArtifacts;
+    }
+    String rawTableName = TableNameBuilder.extractRawTableName(tableNameWithType);
+    try {
+      List<SegmentZKMetadata> metadataList =
+          ZKMetadataProvider.getSegmentsZKMetadata(_propertyStore, tableNameWithType, candidateSegments, null, true);
+      for (SegmentZKMetadata metadata : metadataList) {
+        if (metadata == null) {
+          continue;
+        }
+        URI selectedUri = includeAliases
+            ? SegmentArtifactUtils.resolveOwnedArtifactUri(_dataDir, rawTableName, metadata.getDownloadUrl(),
+                _controllerVipUrl)
+            : SegmentArtifactUtils.getOwnedArtifactUri(_dataDir, rawTableName, metadata, _controllerVipUrl);
+        if (selectedUri != null) {
+          selectedArtifacts.put(metadata.getSegmentName(), selectedUri);
+        }
+      }
+    } catch (Exception e) {
+      LOGGER.warn("Could not resolve selected artifacts for table {}", tableNameWithType, e);
+    }
+    return selectedArtifacts;
+  }
+
+  private void removeSegmentFilesFromStoreInBatch(String tableNameWithType, Map<String, URI> segmentFiles,
+      @Nullable Long deletedSegmentsRetentionMs) {
+    if (segmentFiles.isEmpty()) {
+      return;
+    }
+
     long retentionMs =
         (deletedSegmentsRetentionMs == null) ? _defaultDeletedSegmentsRetentionMs : deletedSegmentsRetentionMs;
     String rawTableName = TableNameBuilder.extractRawTableName(tableNameWithType);
@@ -318,10 +418,20 @@ public class SegmentDeletionManager {
     List<URI> metadataFilesToDelete = new ArrayList<>();
 
     PinotFS pinotFS = PinotFSFactory.create(URIUtils.getUri(_dataDir).getScheme());
+    boolean hasImmutableArtifact = segmentFiles.values().stream().anyMatch(uri -> getImmutableArtifactUri(uri) != null);
+    Set<URI> references = hasImmutableArtifact ? getArtifactReferences(rawTableName) : Set.of();
 
-    for (String segmentId : segments) {
-      URI fileToDeleteURI = getFileToDeleteURI(rawTableName, segmentId);
-      if (fileToDeleteURI == null) {
+    for (Map.Entry<String, URI> entry : segmentFiles.entrySet()) {
+      String segmentId = entry.getKey();
+      URI fileToDeleteURI = entry.getValue();
+      URI artifactUri = getImmutableArtifactUri(fileToDeleteURI);
+      if (artifactUri != null && (references == null || references.contains(artifactUri.normalize()))) {
+        LOGGER.info("Retaining shared or unverified segment artifact: {}", fileToDeleteURI);
+        continue;
+      }
+      if (artifactUri != null && !artifactUri.equals(fileToDeleteURI)) {
+        // A sidecar encountered independently by the orphan scan has no segment retention or sidecar of its own.
+        filesToDelete.add(fileToDeleteURI);
         continue;
       }
       if (retentionMs <= 0) {
@@ -334,7 +444,7 @@ public class SegmentDeletionManager {
       // moveSegmentsToDeletedDir); otherwise it is deleted.
       if (retentionMs <= 0 || !_preserveDeletedSegmentMetadata) {
         try {
-          metadataFilesToDelete.add(SegmentPushUtils.generateSegmentMetadataURI(fileToDeleteURI.toString(), segmentId));
+          metadataFilesToDelete.add(getSegmentMetadataURI(fileToDeleteURI, segmentId));
         } catch (URISyntaxException e) {
           LOGGER.warn("Could not generate segment metadata URI for segment: {}", segmentId, e);
         }
@@ -352,6 +462,61 @@ public class SegmentDeletionManager {
       }
     } catch (IOException e) {
       LOGGER.warn("Could not delete segment/metadata files", e);
+    }
+  }
+
+  @Nullable
+  private static URI getImmutableArtifactUri(URI file) {
+    String fileName = SegmentArtifactUtils.getArtifactFileName(file);
+    String artifactName = Strings.CS.removeEnd(fileName, Constants.METADATA_TAR_GZ_FILE_EXT);
+    if (SegmentArtifactUtils.getLogicalSegmentName(artifactName) == null) {
+      return null;
+    }
+    return fileName.equals(artifactName) ? file : file.resolve(URIUtils.encode(artifactName));
+  }
+
+  /// The two typed tables share a deep-store directory. Either table can reference an artifact under another
+  /// logical name. An uncertain inventory read must keep the artifact.
+  @Nullable
+  private Set<URI> getArtifactReferences(String rawTableName) {
+    Set<URI> references = new HashSet<>();
+    for (TableType type : List.of(TableType.REALTIME, TableType.OFFLINE)) {
+      if (!collectArtifactReferences(rawTableName, TableNameBuilder.forType(type).tableNameWithType(rawTableName),
+          references)) {
+        return null;
+      }
+    }
+    return references;
+  }
+
+  private boolean collectArtifactReferences(String rawTableName, String tableNameWithType, Set<URI> references) {
+    String parentPath = ZKMetadataProvider.constructPropertyStorePathForResource(tableNameWithType);
+    try {
+      List<String> segmentNames = _propertyStore.getChildNames(parentPath, AccessOption.PERSISTENT);
+      if (segmentNames == null) {
+        List<Stat> parentStats = new ArrayList<>(1);
+        _propertyStore.get(List.of(parentPath), parentStats, AccessOption.PERSISTENT, true);
+        // The parent may legitimately have null data. Only an absent Stat proves it is missing.
+        return parentStats.size() == 1 && parentStats.get(0) == null;
+      }
+      if (!segmentNames.isEmpty()) {
+        List<SegmentZKMetadata> metadataList =
+            ZKMetadataProvider.getSegmentsZKMetadata(_propertyStore, tableNameWithType, segmentNames, null, true);
+        for (SegmentZKMetadata metadata : metadataList) {
+          if (metadata == null) {
+            return false;
+          }
+          URI referencedUri = SegmentArtifactUtils.resolveOwnedArtifactUri(_dataDir, rawTableName,
+              metadata.getDownloadUrl(), _controllerVipUrl);
+          if (referencedUri != null) {
+            references.add(referencedUri.normalize());
+          }
+        }
+      }
+      return true;
+    } catch (Exception e) {
+      LOGGER.warn("Could not verify artifact references from table: {}", tableNameWithType, e);
+      return false;
     }
   }
 
@@ -394,7 +559,7 @@ public class SegmentDeletionManager {
       String rawTableName, String retentionSuffix) {
     // Same retention suffix as the archived segment so both expire together; the separate root cannot collide with it.
     try {
-      URI segmentMetadataUri = SegmentPushUtils.generateSegmentMetadataURI(segmentFileUri.toString(), segmentId);
+      URI segmentMetadataUri = getSegmentMetadataURI(segmentFileUri, segmentId);
       if (!pinotFS.exists(segmentMetadataUri)) {
         return;
       }
@@ -414,6 +579,15 @@ public class SegmentDeletionManager {
     }
   }
 
+
+  /// Immutable attempts have attempt-scoped metadata as well. A logical-name sidecar can belong to a different
+  /// live artifact, so deleting an attempt must never fall back to that conventional sidecar.
+  private static URI getSegmentMetadataURI(URI segmentFileUri, String segmentId)
+      throws URISyntaxException {
+    String fileName = URIUtils.decode(URIUtils.getLastPart(segmentFileUri.toString()));
+    String metadataName = SegmentArtifactUtils.getLogicalSegmentName(fileName) != null ? fileName : segmentId;
+    return SegmentPushUtils.generateSegmentMetadataURI(segmentFileUri.toString(), metadataName);
+  }
 
   /// Retrieves the URI for segment deletion by checking two possible segment file variants in deep store.
   /// Looks for the segment file in two formats:

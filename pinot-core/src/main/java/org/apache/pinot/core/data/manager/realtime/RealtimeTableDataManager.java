@@ -46,6 +46,8 @@ import org.apache.commons.collections4.CollectionUtils;
 import org.apache.commons.io.FileUtils;
 import org.apache.commons.lang3.StringUtils;
 import org.apache.commons.lang3.tuple.Pair;
+import org.apache.helix.HelixDataAccessor;
+import org.apache.helix.model.IdealState;
 import org.apache.pinot.common.Utils;
 import org.apache.pinot.common.metadata.segment.SegmentZKMetadata;
 import org.apache.pinot.common.metrics.ServerGauge;
@@ -62,6 +64,7 @@ import org.apache.pinot.segment.local.dedup.TableDedupMetadataManager;
 import org.apache.pinot.segment.local.dedup.TableDedupMetadataManagerFactory;
 import org.apache.pinot.segment.local.indexsegment.immutable.ImmutableSegmentImpl;
 import org.apache.pinot.segment.local.indexsegment.immutable.ImmutableSegmentLoader;
+import org.apache.pinot.segment.local.realtime.ReplicateIngestionProfile;
 import org.apache.pinot.segment.local.realtime.impl.RealtimeSegmentStatsHistory;
 import org.apache.pinot.segment.local.segment.index.loader.IndexLoadingConfig;
 import org.apache.pinot.segment.local.segment.virtualcolumn.VirtualColumnProviderFactory;
@@ -73,6 +76,7 @@ import org.apache.pinot.segment.local.utils.tablestate.TableStateUtils.Readiness
 import org.apache.pinot.segment.spi.ImmutableSegment;
 import org.apache.pinot.segment.spi.IndexSegment;
 import org.apache.pinot.spi.config.table.IndexingConfig;
+import org.apache.pinot.spi.config.table.PauseState;
 import org.apache.pinot.spi.config.table.TableConfig;
 import org.apache.pinot.spi.config.table.UpsertConfig;
 import org.apache.pinot.spi.config.table.ingestion.IngestionConfig;
@@ -81,11 +85,16 @@ import org.apache.pinot.spi.data.DateTimeFieldSpec;
 import org.apache.pinot.spi.data.DateTimeFormatSpec;
 import org.apache.pinot.spi.data.FieldSpec;
 import org.apache.pinot.spi.data.Schema;
+import org.apache.pinot.spi.stream.StreamConfig;
 import org.apache.pinot.spi.stream.StreamConfigProperties;
 import org.apache.pinot.spi.stream.StreamConsumerFactory;
+import org.apache.pinot.spi.stream.StreamConsumerFactoryProvider;
 import org.apache.pinot.spi.stream.StreamMetadataProvider;
 import org.apache.pinot.spi.stream.StreamPartitionMsgOffset;
+import org.apache.pinot.spi.stream.StreamPartitionMsgOffsetFactory;
 import org.apache.pinot.spi.utils.CommonConstants;
+import org.apache.pinot.spi.utils.CommonConstants.ConsumerState;
+import org.apache.pinot.spi.utils.CommonConstants.Helix.StateModel.SegmentStateModel;
 import org.apache.pinot.spi.utils.CommonConstants.Segment.Realtime.Status;
 import org.apache.pinot.spi.utils.IngestionConfigUtils;
 import org.apache.pinot.spi.utils.JsonUtils;
@@ -597,6 +606,81 @@ public class RealtimeTableDataManager extends BaseTableDataManager {
     }
   }
 
+  /// Installs the current replicate-mode owner through the ordinary segment lifecycle. Retried requests for an
+  /// installed generation are no-ops; an old manager retained across a disconnect is offloaded before replay starts.
+  /// The segment lock also prevents a delayed request from replacing a newer local manager.
+  public boolean ensureReplicateConsumer(String segmentName, String expectedFence)
+      throws Exception {
+    Preconditions.checkArgument(StringUtils.isNotBlank(expectedFence), "Missing replicate-mode owner fence");
+    Lock segmentLock = getSegmentLock(segmentName);
+    segmentLock.lock();
+    try {
+      if (_shutDown) {
+        return false;
+      }
+      SegmentZKMetadata expected = getReplicateConsumerMetadata(segmentName, expectedFence);
+      if (expected == null) {
+        return false;
+      }
+      SegmentDataManager existing = _segmentDataManagerMap.get(segmentName);
+      if (existing instanceof RealtimeSegmentDataManager consumer) {
+        String installedFence = consumer.getReplicateFence();
+        if (expectedFence.equals(installedFence) && consumer.getConsumerState() == ConsumerState.CONSUMING) {
+          return true;
+        }
+        if (installedFence != null && installedFence.startsWith(expected.getReplicateIncarnation() + ":")
+            && consumer.getReplicateOwnerGeneration() > expected.getReplicateOwnerGeneration()) {
+          return false;
+        }
+      }
+      if (existing != null) {
+        offloadSegment(segmentName);
+      }
+      if (_shutDown || getReplicateConsumerMetadata(segmentName, expectedFence) == null) {
+        return false;
+      }
+      // Native admission re-reads the metadata and revalidates the assignment before constructing the consumer.
+      addConsumingSegment(segmentName);
+      SegmentDataManager installed = _segmentDataManagerMap.get(segmentName);
+      return installed instanceof RealtimeSegmentDataManager consumer
+          && expectedFence.equals(consumer.getReplicateFence())
+          && consumer.getConsumerState() == ConsumerState.CONSUMING
+          && getReplicateConsumerMetadata(segmentName, expectedFence) != null;
+    } finally {
+      segmentLock.unlock();
+    }
+  }
+
+  @Nullable
+  private SegmentZKMetadata getReplicateConsumerMetadata(String segmentName, String expectedFence)
+      throws IOException {
+    HelixDataAccessor accessor = _helixManager.getHelixDataAccessor();
+    IdealState idealState = accessor.getProperty(accessor.keyBuilder().idealStates(_tableNameWithType));
+    Map<String, String> assignment = idealState != null ? idealState.getInstanceStateMap(segmentName) : null;
+    if (idealState == null || !idealState.isEnabled() || assignment == null || assignment.size() != 1
+        || !SegmentStateModel.CONSUMING.equals(assignment.get(_instanceId))) {
+      return null;
+    }
+    String pauseStateJson = idealState.getRecord().getSimpleField("pauseState");
+    if (pauseStateJson != null) {
+      PauseState pause = JsonUtils.stringToObject(pauseStateJson, PauseState.class);
+      int topicIndex = IngestionConfigUtils.getStreamConfigIndexFromPinotPartitionId(
+          new LLCSegmentName(segmentName).getPartitionGroupId());
+      if (pause.isPaused() || pause.getIndexOfInactiveTopics().contains(topicIndex)) {
+        return null;
+      }
+    } else if (idealState.getRecord().getBooleanField("isTablePaused", false)) {
+      return null;
+    }
+    // Read the fence after the assignment: the Controller changes them in the same versioned transaction.
+    SegmentZKMetadata current = fetchZKMetadata(segmentName);
+    if (current.isReplicateMode() && current.getStatus() == Status.IN_PROGRESS
+        && expectedFence.equals(current.getReplicateFence())) {
+      return current;
+    }
+    return null;
+  }
+
   public Set<Integer> stopTrackingPartitionIngestionDelay(@Nullable Set<Integer> partitionIds) {
     if (CollectionUtils.isEmpty(partitionIds)) {
       return _ingestionDelayTracker.stopTrackingAllPartitions();
@@ -610,6 +694,12 @@ public class RealtimeTableDataManager extends BaseTableDataManager {
   private void doAddConsumingSegment(String segmentName)
       throws Exception {
     SegmentZKMetadata zkMetadata = fetchZKMetadata(segmentName);
+    boolean replicateMode = zkMetadata.isReplicateMode();
+    if (replicateMode && zkMetadata.getStatus() != Status.IN_PROGRESS) {
+      _logger.info("Skipping consumption of replicate-mode segment: {} in status: {}", segmentName,
+          zkMetadata.getStatus());
+      return;
+    }
     if (zkMetadata.getStatus().isCompleted()) {
       // NOTE:
       // 1. When segment is COMMITTING (for pauseless consumption), we still create the RealtimeSegmentDataManager
@@ -663,15 +753,18 @@ public class RealtimeTableDataManager extends BaseTableDataManager {
       }
     }
 
+    TableConfig tableConfig = indexLoadingConfig.getTableConfig();
+    Schema schema = indexLoadingConfig.getSchema();
+    assert tableConfig != null && schema != null;
+    if (replicateMode && !validateReplicateConsumerStart(zkMetadata, tableConfig, schema, partitionGroupId)) {
+      return;
+    }
     _logger.info("Adding new CONSUMING segment: {}", segmentName);
 
     // Delete the segment directory if it already exists
     File segmentDir = new File(_indexDir, segmentName);
     FileUtils.deleteQuietly(segmentDir);
 
-    TableConfig tableConfig = indexLoadingConfig.getTableConfig();
-    Schema schema = indexLoadingConfig.getSchema();
-    assert tableConfig != null && schema != null;
     // Clone a schema to avoid modifying the cached one
     schema = JsonUtils.jsonNodeToObject(schema.toJsonObject(), Schema.class);
     validate(tableConfig, schema);
@@ -709,6 +802,47 @@ public class RealtimeTableDataManager extends BaseTableDataManager {
     throw new IllegalStateException(
         "Table data manager is already shut down, cannot add CONSUMING segment: " + segmentName + " to table: "
             + _tableNameWithType);
+  }
+
+  /// Validates the local inputs before rebuilding a mutable segment, then checks the current assignment and fence.
+  private boolean validateReplicateConsumerStart(SegmentZKMetadata metadata, TableConfig tableConfig, Schema schema,
+      int partitionGroupId)
+      throws IOException, TimeoutException {
+    String segmentName = metadata.getSegmentName();
+    String fence = metadata.getReplicateFence();
+    Preconditions.checkState(fence != null, "Missing owner fence for replicate-mode segment: %s", segmentName);
+    ReplicateIngestionProfile.verify(metadata.getReplicateIngestionProfile(), tableConfig, schema);
+    StreamConfig streamConfig = IngestionConfigUtils.getStreamConfigFromPinotPartitionId(
+        IngestionConfigUtils.getStreamConfigs(tableConfig), partitionGroupId);
+    int streamPartitionId = IngestionConfigUtils.getStreamPartitionIdFromPinotPartitionId(tableConfig,
+        partitionGroupId);
+    StreamConsumerFactory factory = StreamConsumerFactoryProvider.create(streamConfig);
+    StreamPartitionMsgOffsetFactory offsetFactory = factory.createStreamMsgOffsetFactory();
+    StreamPartitionMsgOffset start = offsetFactory.create(metadata.getStartOffset());
+    String endOffset = metadata.getEndOffset();
+    StreamPartitionMsgOffset end = endOffset != null ? offsetFactory.create(endOffset) : null;
+    String clientId = StreamConsumerFactory.getUniqueClientId(_tableNameWithType + "-replicate-start");
+    try (StreamMetadataProvider provider = factory.createReplayPartitionMetadataProvider(clientId, streamPartitionId)) {
+      provider.fetchReplayPartitionMetadata(streamPartitionId, 5_000)
+          .validate(metadata.getReplicateSourceIdentity(), start, end);
+    }
+
+    HelixDataAccessor accessor = _helixManager.getHelixDataAccessor();
+    IdealState idealState = accessor.getProperty(accessor.keyBuilder().idealStates(_tableNameWithType));
+    Map<String, String> assignment = idealState != null ? idealState.getInstanceStateMap(segmentName) : null;
+    if (assignment != null && assignment.size() == 1
+        && SegmentStateModel.CONSUMING.equals(assignment.get(_instanceId))) {
+      // The controller writes owner generation and assignment together. Read the generation after the IS in case
+      // the initial segment metadata came from before a handoff or freeze.
+      SegmentZKMetadata current = fetchZKMetadata(segmentName);
+      if (current.isReplicateMode() && current.getStatus() == Status.IN_PROGRESS
+          && fence.equals(current.getReplicateFence())) {
+        return true;
+      }
+    }
+    _logger.info("Skipping consumption of replicate-mode segment: {} because its assignment or fence changed",
+        segmentName);
+    return false;
   }
 
   /// Counts a published CONSUMING segment through the same deprecated `AbstractMetrics.addValueToTableGauge` API that

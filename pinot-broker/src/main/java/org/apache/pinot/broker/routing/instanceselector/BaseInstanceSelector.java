@@ -22,6 +22,8 @@ import it.unimi.dsi.fastutil.objects.Object2LongOpenHashMap;
 import java.time.Clock;
 import java.util.ArrayList;
 import java.util.Collection;
+import java.util.HashMap;
+import java.util.HashSet;
 import java.util.List;
 import java.util.Map;
 import java.util.Set;
@@ -38,11 +40,13 @@ import org.apache.pinot.common.metadata.segment.SegmentZKMetadata;
 import org.apache.pinot.common.metrics.BrokerMeter;
 import org.apache.pinot.common.metrics.BrokerMetrics;
 import org.apache.pinot.common.request.BrokerRequest;
+import org.apache.pinot.common.utils.LLCSegmentName;
 import org.apache.pinot.common.utils.SegmentUtils;
 import org.apache.pinot.core.routing.SegmentsToQuery;
 import org.apache.pinot.core.transport.ServerInstance;
 import org.apache.pinot.spi.config.table.TableConfig;
 import org.apache.pinot.spi.utils.CommonConstants.Helix.StateModel.SegmentStateModel;
+import org.apache.pinot.spi.utils.CommonConstants.Segment.Realtime;
 import org.apache.pinot.spi.utils.builder.TableNameBuilder;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
@@ -119,6 +123,10 @@ public abstract class BaseInstanceSelector implements InstanceSelector {
 
   protected Set<String> _enabledInstances;
 
+  // Updated under the routing manager's table lock. Query threads only read the published segment states.
+  private final Map<String, Boolean> _replicateModeBySegment = new HashMap<>();
+  private final Set<String> _segmentsAwaitingMode = new HashSet<>();
+
   // _segmentStates is needed for instance selection (multi-threaded), so it is made volatile.
   protected volatile SegmentStates _segmentStates;
   protected Map<String, ServerInstance> _enabledServerStore;
@@ -166,39 +174,86 @@ public abstract class BaseInstanceSelector implements InstanceSelector {
   /// Returns a map from new segment to their creation time based on the ZK metadata.
   Object2LongOpenHashMap<String> getNewSegmentCreationTimeMapFromZK(IdealState idealState, ExternalView externalView,
       Set<String> onlineSegments) {
-    List<String> potentialNewSegments = new ArrayList<>();
+    boolean replicateRouting = idealState.getRecord().getBooleanField(Realtime.REPLICATE_MODE_ROUTING, false);
+    List<String> segmentsToRead = new ArrayList<>();
     Map<String, Map<String, String>> idealStateAssignment = idealState.getRecord().getMapFields();
     Map<String, Map<String, String>> externalViewAssignment = externalView.getRecord().getMapFields();
     for (String segment : onlineSegments) {
-      assert idealStateAssignment.containsKey(segment);
-      if (isPotentialNewSegment(idealStateAssignment.get(segment), externalViewAssignment.get(segment))) {
-        potentialNewSegments.add(segment);
+      Map<String, String> assignment = idealStateAssignment.get(segment);
+      assert assignment != null;
+      Map<String, String> observed = externalViewAssignment.get(segment);
+      boolean potentialNew = isPotentialNewSegment(assignment, observed);
+      boolean resolveMode = replicateRouting && (potentialNew || hasUnconfirmedOnlineReplica(assignment, observed))
+          && LLCSegmentName.of(segment) != null;
+      if (potentialNew || resolveMode) {
+        segmentsToRead.add(segment);
+      }
+      if (resolveMode) {
+        _segmentsAwaitingMode.add(segment);
       }
     }
 
     Object2LongOpenHashMap<String> newSegmentCreationTimeMap = new Object2LongOpenHashMap<>();
     long currentTimeMs = _clock.millis();
-    String segmentZKMetadataPathPrefix =
-        ZKMetadataProvider.constructPropertyStorePathForResource(_tableNameWithType) + "/";
-    List<String> segmentZKMetadataPaths = new ArrayList<>(potentialNewSegments.size());
-    for (String segment : potentialNewSegments) {
-      segmentZKMetadataPaths.add(segmentZKMetadataPathPrefix + segment);
-    }
-    List<ZNRecord> znRecords = _propertyStore.get(segmentZKMetadataPaths, null, AccessOption.PERSISTENT, false);
-    for (ZNRecord record : znRecords) {
+    for (ZNRecord record : readRoutingMetadata(segmentsToRead, replicateRouting)) {
       if (record == null) {
         continue;
       }
       SegmentZKMetadata segmentZKMetadata = new SegmentZKMetadata(record);
+      String segment = segmentZKMetadata.getSegmentName();
+      if (_segmentsAwaitingMode.remove(segment)) {
+        _replicateModeBySegment.put(segment, segmentZKMetadata.isReplicateMode());
+      }
       long creationTimeMs = SegmentUtils.getSegmentCreationTimeMs(segmentZKMetadata);
-      if (InstanceSelector.isNewSegment(creationTimeMs, currentTimeMs, _newSegmentExpirationTimeInSeconds * 1000)) {
-        newSegmentCreationTimeMap.put(segmentZKMetadata.getSegmentName(), creationTimeMs);
+      if ((!replicateRouting || isPotentialNewSegment(idealStateAssignment.get(segment),
+          externalViewAssignment.get(segment)))
+          && InstanceSelector.isNewSegment(creationTimeMs, currentTimeMs, _newSegmentExpirationTimeInSeconds * 1000)) {
+        newSegmentCreationTimeMap.put(segment, creationTimeMs);
       }
     }
     LOGGER.info(NEW_SEGMENTS_MARKER,
         "Got {} new segments: {} for table: {} by reading ZK metadata, current time: {}",
         newSegmentCreationTimeMap.size(), newSegmentCreationTimeMap, _tableNameWithType, currentTimeMs);
     return newSegmentCreationTimeMap;
+  }
+
+  private List<ZNRecord> readRoutingMetadata(Collection<String> segments, boolean replicateRouting) {
+    String pathPrefix = ZKMetadataProvider.constructPropertyStorePathForResource(_tableNameWithType) + "/";
+    List<String> paths = new ArrayList<>(segments.size());
+    for (String segment : segments) {
+      paths.add(pathPrefix + segment);
+    }
+    try {
+      return _propertyStore.get(paths, null, AccessOption.PERSISTENT, false);
+    } catch (RuntimeException e) {
+      if (!replicateRouting) {
+        throw e;
+      }
+      LOGGER.warn("Failed to resolve segment routing metadata for table: {}", _tableNameWithType, e);
+      return List.of();
+    }
+  }
+
+  private static boolean isConsumingSingleton(Map<String, String> assignment) {
+    return assignment.size() == 1 && assignment.containsValue(SegmentStateModel.CONSUMING);
+  }
+
+  /// Returns whether native routing could use a copy of a non-consuming segment before it reaches ONLINE in both IS
+  /// and EV. An EV CONSUMING entry can belong to an earlier owner that has yet to load the committed range.
+  private static boolean hasUnconfirmedOnlineReplica(Map<String, String> assignment,
+      @Nullable Map<String, String> observed) {
+    if (observed == null || isConsumingSingleton(assignment)) {
+      return false;
+    }
+    for (Map.Entry<String, String> entry : observed.entrySet()) {
+      String desired = assignment.get(entry.getKey());
+      String actual = entry.getValue();
+      if (SegmentGroupsBuilder.isOnlineForRouting(desired) && SegmentGroupsBuilder.isOnlineForRouting(actual)
+          && (!SegmentStateModel.ONLINE.equals(desired) || !SegmentStateModel.ONLINE.equals(actual))) {
+        return true;
+      }
+    }
+    return false;
   }
 
   /// Returns whether a segment is qualified as a new segment.
@@ -239,13 +294,32 @@ public abstract class BaseInstanceSelector implements InstanceSelector {
       Object2LongOpenHashMap<String> newSegmentCreationTimeMap) {
     Map<String, Map<String, String>> idealStateAssignment = idealState.getRecord().getMapFields();
     Map<String, Map<String, String>> externalViewAssignment = externalView.getRecord().getMapFields();
+    boolean replicateRouting = idealState.getRecord().getBooleanField(Realtime.REPLICATE_MODE_ROUTING, false);
+    if (replicateRouting) {
+      newSegmentCreationTimeMap.keySet().removeIf(segment -> _segmentsAwaitingMode.contains(segment)
+          || (Boolean.TRUE.equals(_replicateModeBySegment.get(segment))
+              && !isConsumingSingleton(idealStateAssignment.get(segment))));
+    }
     SegmentGroupsBuilder segmentGroupsBuilder =
         new SegmentGroupsBuilder(_tableNameWithType, newSegmentCreationTimeMap, onlineSegments.size(),
             isStrictReplicaGroupRouting(), this::getPool);
     for (String segment : onlineSegments) {
       Map<String, String> idealStateInstanceStateMap = idealStateAssignment.get(segment);
       assert idealStateInstanceStateMap != null;
-      segmentGroupsBuilder.addSegment(segment, idealStateInstanceStateMap, externalViewAssignment.get(segment));
+      Map<String, String> observed = externalViewAssignment.get(segment);
+      if (replicateRouting
+          && (_segmentsAwaitingMode.contains(segment) || Boolean.TRUE.equals(_replicateModeBySegment.get(segment)))
+          && hasUnconfirmedOnlineReplica(idealStateInstanceStateMap, observed)) {
+        Map<String, String> readyReplicas = new HashMap<>();
+        observed.forEach((instance, state) -> {
+          if (SegmentStateModel.ONLINE.equals(state)
+              && SegmentStateModel.ONLINE.equals(idealStateInstanceStateMap.get(instance))) {
+            readyReplicas.put(instance, state);
+          }
+        });
+        observed = readyReplicas;
+      }
+      segmentGroupsBuilder.addSegment(segment, idealStateInstanceStateMap, observed);
     }
     if (_emitSinglePoolSegmentsMetric) {
       _brokerMetrics.addMeteredTableValue(_tableNameWithType, BrokerMeter.SINGLE_POOL_SEGMENTS,
@@ -369,6 +443,11 @@ public abstract class BaseInstanceSelector implements InstanceSelector {
     updateSegmentStates(idealState, externalView, onlineSegments, newSegmentCreationTimeMap);
   }
 
+  @Override
+  public boolean hasPendingSegmentMetadata() {
+    return !_segmentsAwaitingMode.isEmpty();
+  }
+
   /// Returns a map from new segment to their creation time based on the existing in-memory states.
   Object2LongOpenHashMap<String> getNewSegmentCreationTimeMapFromExistingStates(IdealState idealState,
       ExternalView externalView, Set<String> onlineSegments) {
@@ -377,6 +456,12 @@ public abstract class BaseInstanceSelector implements InstanceSelector {
     Map<String, Map<String, String>> idealStateAssignment = idealState.getRecord().getMapFields();
     Map<String, Map<String, String>> externalViewAssignment = externalView.getRecord().getMapFields();
     SegmentGroups segmentGroups = _segmentStates._segmentGroups;
+    boolean replicateRouting = idealState.getRecord().getBooleanField(Realtime.REPLICATE_MODE_ROUTING, false);
+    if (!replicateRouting) {
+      _replicateModeBySegment.clear();
+      _segmentsAwaitingMode.clear();
+    }
+    Set<String> segmentsToResolve = replicateRouting ? new HashSet<>() : Set.of();
     for (String segment : onlineSegments) {
       long creationTimeMs = 0;
       long previousCreationTimeMs = segmentGroups._newSegmentCreationTimeMap.getLong(segment);
@@ -386,15 +471,46 @@ public abstract class BaseInstanceSelector implements InstanceSelector {
             _newSegmentExpirationTimeInSeconds * 1000)) {
           creationTimeMs = previousCreationTimeMs;
         }
-      } else if (segmentGroups._segmentToGroupId.getInt(segment) == SegmentStates.UNKNOWN_SEGMENT) {
-        // This is the first time we see this segment, use the current time as the creation time
+      } else if (segmentGroups._segmentToGroupId.getInt(segment) == SegmentStates.UNKNOWN_SEGMENT
+          || _segmentsAwaitingMode.contains(segment)) {
+        // Approximate first discovery time until the persisted mode and creation time can be read.
         creationTimeMs = currentTimeMs;
       }
+      Map<String, String> assignment = idealStateAssignment.get(segment);
+      assert assignment != null;
+      Map<String, String> observed = externalViewAssignment.get(segment);
       // For recently created segment, check if it is qualified as new segment
-      if (creationTimeMs > 0) {
-        assert idealStateAssignment.containsKey(segment);
-        if (isPotentialNewSegment(idealStateAssignment.get(segment), externalViewAssignment.get(segment))) {
-          newSegmentCreationTimeMap.put(segment, creationTimeMs);
+      boolean potentialNew = creationTimeMs > 0 && isPotentialNewSegment(assignment, observed);
+      if (potentialNew) {
+        newSegmentCreationTimeMap.put(segment, creationTimeMs);
+      }
+      if (replicateRouting && !_replicateModeBySegment.containsKey(segment)
+          && (potentialNew || hasUnconfirmedOnlineReplica(assignment, observed))
+          && LLCSegmentName.of(segment) != null) {
+        segmentsToResolve.add(segment);
+      }
+    }
+    if (replicateRouting) {
+      _replicateModeBySegment.keySet().retainAll(onlineSegments);
+      _segmentsAwaitingMode.retainAll(segmentsToResolve);
+      if (!segmentsToResolve.isEmpty()) {
+        Set<String> previouslyUnresolved = Set.copyOf(_segmentsAwaitingMode);
+        _segmentsAwaitingMode.addAll(segmentsToResolve);
+        for (ZNRecord record : readRoutingMetadata(segmentsToResolve, true)) {
+          if (record != null && _segmentsAwaitingMode.remove(record.getId())) {
+            SegmentZKMetadata metadata = new SegmentZKMetadata(record);
+            String segment = metadata.getSegmentName();
+            _replicateModeBySegment.put(segment, metadata.isReplicateMode());
+            if (previouslyUnresolved.contains(segment) && newSegmentCreationTimeMap.containsKey(segment)) {
+              long creationTimeMs = SegmentUtils.getSegmentCreationTimeMs(metadata);
+              if (InstanceSelector.isNewSegment(creationTimeMs, currentTimeMs,
+                  _newSegmentExpirationTimeInSeconds * 1000)) {
+                newSegmentCreationTimeMap.put(segment, creationTimeMs);
+              } else {
+                newSegmentCreationTimeMap.removeLong(segment);
+              }
+            }
+          }
         }
       }
     }

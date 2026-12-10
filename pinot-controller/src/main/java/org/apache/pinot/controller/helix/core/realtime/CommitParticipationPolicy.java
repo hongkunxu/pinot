@@ -19,12 +19,13 @@
 package org.apache.pinot.controller.helix.core.realtime;
 
 import java.util.Map;
+import java.util.function.BooleanSupplier;
 import javax.annotation.Nullable;
 import org.apache.pinot.common.protocols.SegmentCompletionProtocol;
 import org.apache.pinot.spi.stream.StreamPartitionMsgOffset;
 
 
-/// Chooses a committer from the reported offsets while the FSM is waiting for a winner.
+/// Determines how many replicas can participate in segment completion, who wins, and which requests can proceed.
 /// A scheme can share its policy across concurrent FSMs, so implementations must be thread-safe.
 @FunctionalInterface
 interface CommitParticipationPolicy {
@@ -35,6 +36,28 @@ interface CommitParticipationPolicy {
   @Nullable
   CommitterSelection selectCommitter(String reportingInstance, String stopReason,
       Map<String, StreamPartitionMsgOffset> offsets, int expectedReportCount, boolean selectionDeadlineExceeded);
+
+  /// Returns the number of replicas expected to report before accounting for stopped replicas.
+  default int reportingReplicaCount(int replicationFactor) {
+    return replicationFactor;
+  }
+
+  /// Checks the caller before the FSM processes the commit start in its current state.
+  default boolean allowsCommitStart(String requester, @Nullable String winner) {
+    return true;
+  }
+
+  /// Checks the caller and offset before the sequence policy evaluates the requested extension.
+  default boolean allowsBuildTimeExtension(String requester, StreamPartitionMsgOffset offset, @Nullable String winner,
+      @Nullable StreamPartitionMsgOffset winningOffset) {
+    return true;
+  }
+
+  /// Checks participation before the FSM validates the commit end phase.
+  /// Evaluate the accepted-attempt check during this call only if the policy needs it.
+  default CommitEndDecision checkCommitEnd(boolean excluded, BooleanSupplier matchesAcceptedAttempt) {
+    return excluded ? CommitEndDecision.REJECT_AND_ABORT : CommitEndDecision.CONTINUE;
+  }
 
   @Nullable
   private static CommitterSelection selectByReplicaOffset(String reportingInstance, String stopReason,
@@ -60,6 +83,10 @@ interface CommitParticipationPolicy {
       winner = reportingInstance;
     }
     return new CommitterSelection(winner, maxOffset);
+  }
+
+  enum CommitEndDecision {
+    CONTINUE, REJECT, REJECT_AND_ABORT
   }
 
   /// The selected reporter and the offset used as the completion boundary.

@@ -103,6 +103,7 @@ import org.apache.pinot.spi.stream.StreamMetadataProvider;
 import org.apache.pinot.spi.stream.StreamPartitionMsgOffset;
 import org.apache.pinot.spi.utils.CommonConstants;
 import org.apache.pinot.spi.utils.CommonConstants.Helix.StateModel.SegmentStateModel;
+import org.apache.pinot.spi.utils.CommonConstants.Segment.Realtime;
 import org.apache.pinot.spi.utils.Enablement;
 import org.apache.pinot.spi.utils.IngestionConfigUtils;
 import org.apache.pinot.spi.utils.StringUtil;
@@ -221,6 +222,21 @@ public class TableRebalancer {
     }
   }
 
+  private boolean hasReplicateConsumers(TableConfig tableConfig, IdealState idealState) {
+    if (IngestionConfigUtils.isReplicateModeEnabled(tableConfig)) {
+      return true;
+    }
+    if (!idealState.getRecord().getBooleanField(Realtime.REPLICATE_MODE_ROUTING, false)) {
+      return false;
+    }
+    return idealState.getRecord().getMapFields().entrySet().stream()
+        .filter(entry -> entry.getValue().size() == 1
+            && !entry.getValue().containsValue(SegmentStateModel.ONLINE))
+        .map(entry -> ZKMetadataProvider.getSegmentZKMetadata(_helixManager.getHelixPropertyStore(),
+            tableConfig.getTableName(), entry.getKey()))
+        .anyMatch(metadata -> metadata != null && metadata.isReplicateMode());
+  }
+
   private RebalanceResult doRebalance(TableConfig tableConfig, RebalanceConfig rebalanceConfig,
       @Nullable String rebalanceJobId, @Nullable Map<String, Set<String>> providedTierToSegmentsMap) {
     long startTimeMs = System.currentTimeMillis();
@@ -301,6 +317,12 @@ public class TableRebalancer {
           tableRebalanceLogger);
       return new RebalanceResult(rebalanceJobId, RebalanceResult.Status.FAILED,
           "Cannot rebalance disabled table without downtime", null, null, null, null, null);
+    }
+
+    if (includeConsuming && hasReplicateConsumers(tableConfig, currentIdealState)) {
+      String error = "Rebalance of consuming partitions is unavailable for Kafka replicate-mode tables";
+      onReturnFailure(error, null, tableRebalanceLogger);
+      return new RebalanceResult(rebalanceJobId, RebalanceResult.Status.FAILED, error, null, null, null, null, null);
     }
 
     tableRebalanceLogger.info("Processing instance partitions");

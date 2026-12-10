@@ -23,6 +23,7 @@ import com.google.common.base.Preconditions;
 import com.google.common.util.concurrent.Uninterruptibles;
 import java.io.Closeable;
 import java.io.File;
+import java.io.IOException;
 import java.time.Duration;
 import java.time.Instant;
 import java.util.List;
@@ -40,6 +41,7 @@ import org.apache.pinot.common.utils.TarCompressionUtils;
 import org.apache.pinot.segment.local.indexsegment.mutable.MutableSegmentImpl;
 import org.apache.pinot.segment.local.io.writer.impl.MmapMemoryManager;
 import org.apache.pinot.segment.local.realtime.DecodeRetryTracker;
+import org.apache.pinot.segment.local.realtime.ReplicateIngestionProfile;
 import org.apache.pinot.segment.local.realtime.converter.RealtimeSegmentConverter;
 import org.apache.pinot.segment.local.realtime.impl.RealtimeSegmentConfig;
 import org.apache.pinot.segment.local.realtime.impl.RealtimeSegmentStatsHistory;
@@ -59,6 +61,7 @@ import org.apache.pinot.spi.plugin.PluginManager;
 import org.apache.pinot.spi.stream.MessageBatch;
 import org.apache.pinot.spi.stream.PartitionGroupConsumer;
 import org.apache.pinot.spi.stream.PartitionGroupConsumptionStatus;
+import org.apache.pinot.spi.stream.PermanentConsumerException;
 import org.apache.pinot.spi.stream.StreamConfig;
 import org.apache.pinot.spi.stream.StreamConsumerFactory;
 import org.apache.pinot.spi.stream.StreamConsumerFactoryProvider;
@@ -99,6 +102,7 @@ public class StatelessRealtimeSegmentWriter implements Closeable {
 
   private static final int DEFAULT_CAPACITY = 100_000;
   private static final int DEFAULT_FETCH_TIMEOUT_MS = 5000;
+  private static final long REPLAY_METADATA_TIMEOUT_MS = TimeUnit.SECONDS.toMillis(10);
   public static final String SEGMENT_STATS_FILE_NAME = "segment-stats.ser";
   public static final String RESOURCE_TMP_DIR_PREFIX = "resourceTmpDir_";
   public static final String RESOURCE_DATA_DIR_PREFIX = "resourceDataDir_";
@@ -108,6 +112,7 @@ public class StatelessRealtimeSegmentWriter implements Closeable {
   private final String _tableNameWithType;
   private final int _partitionGroupId;
   private final SegmentZKMetadata _segmentZKMetadata;
+  private final boolean _strictReplay;
   private final TableConfig _tableConfig;
   private final Schema _schema;
   private final StreamConfig _streamConfig;
@@ -144,7 +149,14 @@ public class StatelessRealtimeSegmentWriter implements Closeable {
     _tableNameWithType = TableNameBuilder.forType(TableType.REALTIME).tableNameWithType(llcSegmentName.getTableName());
     _segmentZKMetadata = segmentZKMetadata;
     _tableConfig = indexLoadingConfig.getTableConfig();
-    _schema = indexLoadingConfig.getSchema();
+    _strictReplay = segmentZKMetadata.isReplicateMode();
+    if (_strictReplay) {
+      Schema baseSchema = indexLoadingConfig.getSchema();
+      ReplicateIngestionProfile.verify(segmentZKMetadata.getReplicateIngestionProfile(), _tableConfig, baseSchema);
+      _schema = ReplicateIngestionProfile.prepareReplaySchema(_tableConfig, baseSchema, segmentZKMetadata);
+    } else {
+      _schema = indexLoadingConfig.getSchema();
+    }
     String tableDataDir = indexLoadingConfig.getTableDataDir() == null ? FileUtils.getTempDirectory().getAbsolutePath()
         : indexLoadingConfig.getTableDataDir();
     File reingestionDir = new File(tableDataDir, "reingestion");
@@ -152,10 +164,9 @@ public class StatelessRealtimeSegmentWriter implements Closeable {
         new File(reingestionDir, RESOURCE_TMP_DIR_PREFIX + _segmentName + "_" + System.currentTimeMillis());
     _resourceDataDir =
         new File(reingestionDir, RESOURCE_DATA_DIR_PREFIX + _segmentName + "_" + System.currentTimeMillis());
-    FileUtils.deleteQuietly(_resourceTmpDir);
-    FileUtils.deleteQuietly(_resourceDataDir);
-    FileUtils.forceMkdir(_resourceTmpDir);
-    FileUtils.forceMkdir(_resourceDataDir);
+    if (!_strictReplay) {
+      initializeWorkingDirectories();
+    }
 
     _logger = LoggerFactory.getLogger(StatelessRealtimeSegmentWriter.class.getName() + "_" + _segmentName);
 
@@ -168,22 +179,40 @@ public class StatelessRealtimeSegmentWriter implements Closeable {
 
     String clientId = getClientId();
     _consumerFactory = StreamConsumerFactoryProvider.create(_streamConfig);
-    _partitionMetadataProvider = _consumerFactory.createPartitionMetadataProvider(clientId, _partitionGroupId);
+    _partitionMetadataProvider = createConfiguredPartitionMetadataProvider(clientId);
+    if (_strictReplay) {
+      try {
+        validateReplaySource();
+        initializeWorkingDirectories();
+      } catch (Exception e) {
+        try {
+          _partitionMetadataProvider.close();
+        } catch (Exception closeException) {
+          e.addSuppressed(closeException);
+        }
+        throw e;
+      }
+    }
 
     // Create a simple PartitionGroupConsumptionStatus
     PartitionGroupConsumptionStatus partitionGroupConsumptionStatus =
         new PartitionGroupConsumptionStatus(_partitionGroupId, 0, _startOffset, null, null);
 
-    _consumer = _consumerFactory.createPartitionGroupConsumer(clientId, partitionGroupConsumptionStatus);
+    _consumer = _strictReplay
+        ? _consumerFactory.createReplayPartitionGroupConsumer(clientId, partitionGroupConsumptionStatus, null)
+        : _consumerFactory.createPartitionGroupConsumer(clientId, partitionGroupConsumptionStatus);
 
     // Initialize decoder
     Set<String> fieldsToRead = IngestionUtils.getFieldsForRecordExtractor(_tableConfig, _schema);
     _decoder = createDecoder(fieldsToRead);
 
     // Fetch capacity from indexLoadingConfig or use default
-    int capacity = _streamConfig.getFlushThresholdRows();
+    int capacity = _strictReplay ? segmentZKMetadata.getSizeThresholdToFlushSegment() : 0;
     if (capacity <= 0) {
-      capacity = DEFAULT_CAPACITY;
+      capacity = _streamConfig.getFlushThresholdRows();
+    }
+    if (capacity <= 0) {
+      capacity = _strictReplay ? StreamConfig.DEFAULT_FLUSH_THRESHOLD_ROWS : DEFAULT_CAPACITY;
     }
 
     // Fetch average number of multi-values from indexLoadingConfig
@@ -213,6 +242,10 @@ public class StatelessRealtimeSegmentWriter implements Closeable {
             && ingestionConfig.getStreamIngestionConfig().isDropRecordOnPartitionMismatch());
 
     setPartitionParameters(realtimeSegmentConfigBuilder, _tableConfig.getIndexingConfig().getSegmentPartitionConfig());
+    if (_strictReplay) {
+      realtimeSegmentConfigBuilder.setTimeColumnName(_tableConfig.getValidationConfig().getTimeColumnName())
+          .setDefaultNullHandlingEnabled(_tableConfig.getIndexingConfig().isNullHandlingEnabled());
+    }
 
     _realtimeSegment = new MutableSegmentImpl(realtimeSegmentConfigBuilder.build(), null);
 
@@ -225,6 +258,20 @@ public class StatelessRealtimeSegmentWriter implements Closeable {
 
   private String getClientId() {
     return _tableNameWithType + "-" + _partitionGroupId;
+  }
+
+  private void validateReplaySource()
+      throws java.util.concurrent.TimeoutException {
+    _partitionMetadataProvider.fetchReplayPartitionMetadata(_partitionGroupId, REPLAY_METADATA_TIMEOUT_MS)
+        .validate(_segmentZKMetadata.getReplicateSourceIdentity(), _startOffset, _endOffset);
+  }
+
+  private void initializeWorkingDirectories()
+      throws IOException {
+    FileUtils.deleteQuietly(_resourceTmpDir);
+    FileUtils.deleteQuietly(_resourceDataDir);
+    FileUtils.forceMkdir(_resourceTmpDir);
+    FileUtils.forceMkdir(_resourceDataDir);
   }
 
   public void startConsumption() {
@@ -345,6 +392,9 @@ public class StatelessRealtimeSegmentWriter implements Closeable {
                 _realtimeSegment.index(transformedRow, metadata);
               }
             } else {
+              if (_strictReplay) {
+                throw new PermanentConsumerException("Could not decode a record during strict replay");
+              }
               _logger.warn("Failed to decode message at offset {}: {}", _currentOffset, decodedResult.getException());
             }
             currentMessageFetchOffset = metadata.getNextOffset();
@@ -363,6 +413,9 @@ public class StatelessRealtimeSegmentWriter implements Closeable {
             continue;
           }
           _currentOffset = messageBatch.getOffsetOfNextBatch();
+        }
+        if (_strictReplay) {
+          validateReplaySource();
         }
         _isSuccess = true;
       } catch (Exception e) {
@@ -410,6 +463,7 @@ public class StatelessRealtimeSegmentWriter implements Closeable {
   }
 
   public File buildSegment() {
+    Preconditions.checkState(!_strictReplay || _isSuccess, "Strict replay did not finish successfully");
     _logger.info("Building segment from {} to {}", _startOffset, _endOffset);
     long startTimeMs = now();
     try {
@@ -529,7 +583,13 @@ public class StatelessRealtimeSegmentWriter implements Closeable {
   private void createPartitionMetadataProvider(String reason) {
     closePartitionMetadataProvider();
     _logger.info("Creating new partition metadata provider, reason: {}", reason);
-    _partitionMetadataProvider = _consumerFactory.createPartitionMetadataProvider(getClientId(), _partitionGroupId);
+    _partitionMetadataProvider = createConfiguredPartitionMetadataProvider(getClientId());
+  }
+
+  private StreamMetadataProvider createConfiguredPartitionMetadataProvider(String clientId) {
+    return _strictReplay
+        ? _consumerFactory.createReplayPartitionMetadataProvider(clientId, _partitionGroupId)
+        : _consumerFactory.createPartitionMetadataProvider(clientId, _partitionGroupId);
   }
 
   private void closePartitionMetadataProvider() {
@@ -544,7 +604,20 @@ public class StatelessRealtimeSegmentWriter implements Closeable {
 
   @Override
   public void close() {
-    stopConsumption();
+    if (_strictReplay) {
+      if (_consumerThread == null) {
+        try {
+          _consumer.close();
+        } catch (Exception e) {
+          _logger.warn("Failed to close the unused replay consumer", e);
+        }
+      } else {
+        stopConsumption();
+      }
+      closePartitionMetadataProvider();
+    } else {
+      stopConsumption();
+    }
     _realtimeSegment.destroy();
     FileUtils.deleteQuietly(_resourceTmpDir);
     FileUtils.deleteQuietly(_resourceDataDir);

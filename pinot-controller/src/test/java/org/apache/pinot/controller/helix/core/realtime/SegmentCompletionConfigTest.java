@@ -20,31 +20,37 @@ package org.apache.pinot.controller.helix.core.realtime;
 
 import java.util.Map;
 import org.apache.pinot.spi.env.PinotConfiguration;
-import org.testng.Assert;
 import org.testng.annotations.Test;
 
-import static org.apache.pinot.controller.helix.core.realtime.SegmentCompletionConfig.*;
+import static org.apache.pinot.controller.helix.core.realtime.SegmentCompletionConfig.BLOCKING_FSM_SCHEME;
+import static org.apache.pinot.controller.helix.core.realtime.SegmentCompletionConfig.BLOCKING_REPLICATE_FSM_SCHEME;
+import static org.apache.pinot.controller.helix.core.realtime.SegmentCompletionConfig.DEFAULT_FSM_SCHEME;
+import static org.apache.pinot.controller.helix.core.realtime.SegmentCompletionConfig.DEFAULT_FSM_SCHEME_KEY;
+import static org.apache.pinot.controller.helix.core.realtime.SegmentCompletionConfig.DEFAULT_PAUSELESS_FSM_SCHEME_KEY;
+import static org.apache.pinot.controller.helix.core.realtime.SegmentCompletionConfig.FSM_SCHEME;
+import static org.apache.pinot.controller.helix.core.realtime.SegmentCompletionConfig.PAUSELESS_FSM_SCHEME;
+import static org.testng.Assert.assertEquals;
 
 
 public class SegmentCompletionConfigTest {
 
   private static final String DEFAULT_FSM_CLASS = "org.example.DefaultSegmentCompletionFSM";
   private static final String PAUSELESS_FSM_CLASS = "org.example.PauselessCompletionFSM";
+  private static final String REPLICATE_FSM_CLASS = "org.example.ReplicateCompletionFSM";
   private static final String CUSTOM_FSM_CLASS =
       "org.apache.pinot.controller.helix.core.realtime.CustomSegmentCompletionFSM";
 
   @Test
   public void testGetFsmSchemes() {
     String customSchemeKey = FSM_SCHEME + "custom";
-    PinotConfiguration pinotConfiguration = new PinotConfiguration(
-        Map.of(DEFAULT_PAUSELESS_FSM_SCHEME_KEY, PAUSELESS_FSM_CLASS, DEFAULT_FSM_SCHEME_KEY, DEFAULT_FSM_CLASS,
-            customSchemeKey, CUSTOM_FSM_CLASS));
+    PinotConfiguration pinotConfiguration = new PinotConfiguration(Map.of(
+        DEFAULT_PAUSELESS_FSM_SCHEME_KEY, PAUSELESS_FSM_CLASS, DEFAULT_FSM_SCHEME_KEY, DEFAULT_FSM_CLASS,
+        FSM_SCHEME + BLOCKING_REPLICATE_FSM_SCHEME, REPLICATE_FSM_CLASS, customSchemeKey, CUSTOM_FSM_CLASS));
     SegmentCompletionConfig segmentCompletionConfig = new SegmentCompletionConfig(pinotConfiguration);
-    Map<String, String> expectedFsmSchemes =
-        Map.of(DEFAULT_FSM_SCHEME, DEFAULT_FSM_CLASS, DEFAULT_PAUSELESS_FSM_SCHEME, PAUSELESS_FSM_CLASS, "custom",
-            CUSTOM_FSM_CLASS);
-    Assert.assertEquals(expectedFsmSchemes, segmentCompletionConfig.getFsmSchemes());
-    Assert.assertEquals(segmentCompletionConfig.getDefaultFsmScheme(), DEFAULT_FSM_SCHEME);
-    Assert.assertEquals(segmentCompletionConfig.getDefaultPauselessFsmScheme(), DEFAULT_PAUSELESS_FSM_SCHEME);
+    Map<String, String> expectedFsmSchemes = Map.of(DEFAULT_FSM_SCHEME, DEFAULT_FSM_CLASS, PAUSELESS_FSM_SCHEME,
+        PAUSELESS_FSM_CLASS, BLOCKING_REPLICATE_FSM_SCHEME, REPLICATE_FSM_CLASS, "custom", CUSTOM_FSM_CLASS);
+    assertEquals(segmentCompletionConfig.getFsmSchemes(), expectedFsmSchemes);
+    assertEquals(segmentCompletionConfig.getDefaultFsmScheme(), BLOCKING_FSM_SCHEME);
+    assertEquals(segmentCompletionConfig.getDefaultPauselessFsmScheme(), PAUSELESS_FSM_SCHEME);
   }
 }

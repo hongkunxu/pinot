@@ -34,9 +34,26 @@ import org.testng.Assert;
 import org.testng.annotations.Test;
 
 import static org.testng.Assert.assertEquals;
+import static org.testng.Assert.assertFalse;
+import static org.testng.Assert.assertTrue;
 
 
 public class SegmentZKMetadataTest {
+
+  @Test
+  public void testReplicateModeMarker() {
+    ZNRecord legacyRecord = new ZNRecord("segment");
+    SegmentZKMetadata segmentMetadata = new SegmentZKMetadata(legacyRecord);
+    assertFalse(segmentMetadata.isReplicateMode());
+
+    segmentMetadata.setReplicateMode(true);
+    ZNRecord persistedRecord = segmentMetadata.toZNRecord();
+    assertEquals(persistedRecord.getSimpleField(CommonConstants.Segment.Realtime.REPLICATE_MODE), "true");
+    assertTrue(new SegmentZKMetadata(persistedRecord).isReplicateMode());
+
+    segmentMetadata.setReplicateMode(false);
+    assertFalse(new SegmentZKMetadata(segmentMetadata.toZNRecord()).isReplicateMode());
+  }
 
   @Test
   public void realtimeSegmentZKMetadataConversionTest()

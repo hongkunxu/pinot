@@ -21,8 +21,10 @@ package org.apache.pinot.controller.helix.core.realtime;
 import com.google.common.annotations.VisibleForTesting;
 import com.google.common.base.Preconditions;
 import java.util.Map;
+import java.util.Objects;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.TimeUnit;
+import javax.annotation.Nullable;
 import org.apache.helix.HelixManager;
 import org.apache.pinot.common.metadata.segment.SegmentZKMetadata;
 import org.apache.pinot.common.metrics.ControllerGauge;
@@ -37,8 +39,10 @@ import org.apache.pinot.spi.stream.StreamConfig;
 import org.apache.pinot.spi.stream.StreamConsumerFactoryProvider;
 import org.apache.pinot.spi.stream.StreamPartitionMsgOffset;
 import org.apache.pinot.spi.stream.StreamPartitionMsgOffsetFactory;
+import org.apache.pinot.spi.utils.CommonConstants.Segment.Realtime.Status;
 import org.apache.pinot.spi.utils.IngestionConfigUtils;
 import org.apache.pinot.spi.utils.builder.TableNameBuilder;
+import org.apache.zookeeper.data.Stat;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 
@@ -55,7 +59,7 @@ public class SegmentCompletionManager {
 
   private final HelixManager _helixManager;
   // A map that holds the FSM for each segment.
-  private final Map<String, SegmentCompletionFSM> _fsmMap = new ConcurrentHashMap<>();
+  private final Map<String, FsmEntry> _fsmMap = new ConcurrentHashMap<>();
   private final Map<String, Long> _commitTimeMap = new ConcurrentHashMap<>();
   private final PinotLLCRealtimeSegmentManager _segmentManager;
   private final ControllerMetrics _controllerMetrics;
@@ -116,12 +120,45 @@ public class SegmentCompletionManager {
     return _controllerMetrics;
   }
 
-  private SegmentCompletionFSM lookupOrCreateFsm(LLCSegmentName llcSegmentName, String msgType) {
-    String segmentName = llcSegmentName.getSegmentName();
-    // Look up without locking first. computeIfAbsent() can lock the hash bin even when the key is present, so it can
-    // wait for the creation of another segment's FSM, which reads ZooKeeper.
-    SegmentCompletionFSM fsm = _fsmMap.get(segmentName);
-    return fsm != null ? fsm : _fsmMap.computeIfAbsent(segmentName, k -> createFsm(llcSegmentName, msgType));
+  private record FsmEntry(SegmentCompletionFSM fsm, String fence, long generation, int metadataVersion) {
+  }
+
+  @Nullable
+  private FsmEntry lookupOrCreateFsm(LLCSegmentName segment, SegmentCompletionProtocol.Request.Params params,
+      String msgType) {
+    String segmentName = segment.getSegmentName();
+    FsmEntry entry = _fsmMap.get(segmentName);
+    if (entry != null && entry.fence() == null && params.getReplicateFence() == null) {
+      return entry;
+    }
+
+    String table = TableNameBuilder.REALTIME.tableNameWithType(segment.getTableName());
+    Stat stat = params.getReplicateFence() != null ? new Stat() : null;
+    SegmentZKMetadata metadata = _segmentManager.getSegmentZKMetadata(table, segmentName, stat);
+    if (metadata.isReplicateMode() && !_segmentManager.isReplicateRequestAuthorized(table, metadata, params)) {
+      return null;
+    }
+    if (!metadata.isReplicateMode() && params.getReplicateFence() != null) {
+      return null;
+    }
+    String fence = metadata.getReplicateFence();
+    if (entry != null && Objects.equals(entry.fence(), fence)
+        && (!metadata.isReplicateMode() || metadata.getStatus() != Status.DONE)) {
+      return entry;
+    }
+    FsmEntry selected = _fsmMap.compute(segmentName, (key, existing) -> {
+      long generation = metadata.getReplicateOwnerGeneration();
+      int version = stat != null ? stat.getVersion() : 0;
+      if (existing != null && !Objects.equals(existing.fence(), fence) && existing.generation() > generation) {
+        return existing;
+      }
+      if (existing != null && Objects.equals(existing.fence(), fence)
+          && (metadata.getStatus() != Status.DONE || existing.metadataVersion() >= version)) {
+        return existing;
+      }
+      return new FsmEntry(createFsm(segment, msgType, metadata), fence, generation, version);
+    });
+    return Objects.equals(selected.fence(), fence) ? selected : null;
   }
 
   /// Parses an offset reported for the segment with the offset factory of its FSM, so that a request for an existing
@@ -135,19 +172,24 @@ public class SegmentCompletionManager {
     return factory.create(offset);
   }
 
-  private SegmentCompletionFSM createFsm(LLCSegmentName llcSegmentName, String msgType) {
+  private SegmentCompletionFSM createFsm(LLCSegmentName llcSegmentName, String msgType,
+      SegmentZKMetadata segmentMetadata) {
     String realtimeTableName = TableNameBuilder.REALTIME.tableNameWithType(llcSegmentName.getTableName());
-    String segmentName = llcSegmentName.getSegmentName();
-    SegmentZKMetadata segmentMetadata = _segmentManager.getSegmentZKMetadata(realtimeTableName, segmentName, null);
-
     TableConfig tableConfig = _segmentManager.getTableConfig(realtimeTableName);
     String factoryName;
-    if (PauselessConsumptionUtils.isPauselessEnabled(tableConfig)) {
+    boolean pauseless = segmentMetadata.isReplicateMode()
+        ? segmentMetadata.isReplicatePauseless() : PauselessConsumptionUtils.isPauselessEnabled(tableConfig);
+    if (pauseless) {
       factoryName = _segmentCompletionConfig.getDefaultPauselessFsmScheme();
       _controllerMetrics.setValueOfTableGauge(realtimeTableName, ControllerGauge.PAUSELESS_CONSUMPTION_ENABLED, 1);
     } else {
       factoryName = _segmentCompletionConfig.getDefaultFsmScheme();
       _controllerMetrics.setValueOfTableGauge(realtimeTableName, ControllerGauge.PAUSELESS_CONSUMPTION_ENABLED, 0);
+    }
+
+    if (segmentMetadata.isReplicateMode()) {
+      factoryName = pauseless ? SegmentCompletionConfig.PAUSELESS_FSM_SCHEME
+          : SegmentCompletionConfig.BLOCKING_FSM_SCHEME;
     }
 
     Preconditions.checkState(SegmentCompletionFSMFactory.isFactoryTypeSupported(factoryName),
@@ -175,17 +217,21 @@ public class SegmentCompletionManager {
     final String stopReason = reqParams.getReason();
 
     SegmentCompletionProtocol.Response response = SegmentCompletionProtocol.RESP_FAILED;
-    SegmentCompletionFSM fsm = null;
+    FsmEntry entry = null;
     try {
-      fsm = lookupOrCreateFsm(segmentName, SegmentCompletionProtocol.MSG_TYPE_CONSUMED);
+      entry = lookupOrCreateFsm(segmentName, reqParams, SegmentCompletionProtocol.MSG_TYPE_CONSUMED);
+      if (entry == null) {
+        return SegmentCompletionProtocol.RESP_DISCARD;
+      }
+      SegmentCompletionFSM fsm = entry.fsm();
       StreamPartitionMsgOffset offset = parseOffset(fsm, segmentName, reqParams.getStreamPartitionMsgOffset());
       response = fsm.segmentConsumed(instanceId, offset, stopReason);
     } catch (Exception e) {
       LOGGER.error("Caught exception in segmentConsumed for segment {}", segmentNameStr, e);
     }
-    if (fsm != null && fsm.isDone()) {
-      LOGGER.info("Removing FSM (if present):{}", fsm.toString());
-      _fsmMap.remove(segmentNameStr);
+    if (entry != null && entry.fsm().isDone()) {
+      LOGGER.info("Removing FSM (if present): {}", entry.fsm());
+      _fsmMap.remove(segmentNameStr, entry);
     }
     return response;
   }
@@ -207,17 +253,21 @@ public class SegmentCompletionManager {
     if (!isLeader(tableName) || !_helixManager.isConnected()) {
       return SegmentCompletionProtocol.RESP_NOT_LEADER;
     }
-    SegmentCompletionFSM fsm = null;
+    FsmEntry entry = null;
     SegmentCompletionProtocol.Response response = SegmentCompletionProtocol.RESP_FAILED;
     try {
-      fsm = lookupOrCreateFsm(segmentName, SegmentCompletionProtocol.MSG_TYPE_COMMIT);
+      entry = lookupOrCreateFsm(segmentName, reqParams, SegmentCompletionProtocol.MSG_TYPE_COMMIT);
+      if (entry == null) {
+        return SegmentCompletionProtocol.RESP_FAILED;
+      }
+      SegmentCompletionFSM fsm = entry.fsm();
       response = fsm.segmentCommitStart(reqParams);
     } catch (Exception e) {
       LOGGER.error("Caught exception in segmentCommitStart for segment {}", segmentNameStr, e);
     }
-    if (fsm != null && fsm.isDone()) {
-      LOGGER.info("Removing FSM (if present):{}", fsm.toString());
-      _fsmMap.remove(segmentNameStr);
+    if (entry != null && entry.fsm().isDone()) {
+      LOGGER.info("Removing FSM (if present): {}", entry.fsm());
+      _fsmMap.remove(segmentNameStr, entry);
     }
     return response;
   }
@@ -231,18 +281,22 @@ public class SegmentCompletionManager {
     }
     final String instanceId = reqParams.getInstanceId();
     final int extTimeSec = reqParams.getExtraTimeSec();
-    SegmentCompletionFSM fsm = null;
+    FsmEntry entry = null;
     SegmentCompletionProtocol.Response response = SegmentCompletionProtocol.RESP_FAILED;
     try {
-      fsm = lookupOrCreateFsm(segmentName, SegmentCompletionProtocol.MSG_TYPE_COMMIT);
+      entry = lookupOrCreateFsm(segmentName, reqParams, SegmentCompletionProtocol.MSG_TYPE_COMMIT);
+      if (entry == null) {
+        return SegmentCompletionProtocol.RESP_FAILED;
+      }
+      SegmentCompletionFSM fsm = entry.fsm();
       StreamPartitionMsgOffset offset = parseOffset(fsm, segmentName, reqParams.getStreamPartitionMsgOffset());
       response = fsm.extendBuildTime(instanceId, offset, extTimeSec);
     } catch (Exception e) {
       LOGGER.error("Caught exception in extendBuildTime for segment {}", segmentNameStr, e);
     }
-    if (fsm != null && fsm.isDone()) {
-      LOGGER.info("Removing FSM (if present):{}", fsm.toString());
-      _fsmMap.remove(segmentNameStr);
+    if (entry != null && entry.fsm().isDone()) {
+      LOGGER.info("Removing FSM (if present): {}", entry.fsm());
+      _fsmMap.remove(segmentNameStr, entry);
     }
     return response;
   }
@@ -250,14 +304,34 @@ public class SegmentCompletionManager {
   public SegmentCompletionProtocol.Response reduceSegmentSizeAndReset(
       SegmentCompletionProtocol.Request.Params reqParams) {
     String segmentName = reqParams.getSegmentName();
-    SegmentCompletionFSM fsm = _fsmMap.get(segmentName);
-    if (fsm != null && fsm.isImmutableSegmentCreated()) {
-      // In this case, other replica already starts committing the segment. It is a false alert.
+    FsmEntry entry = _fsmMap.get(segmentName);
+    LLCSegmentName llcSegment = new LLCSegmentName(segmentName);
+    String table = TableNameBuilder.REALTIME.tableNameWithType(llcSegment.getTableName());
+    if (entry == null || entry.fence() != null || reqParams.getReplicateFence() != null) {
+      SegmentZKMetadata metadata = _segmentManager.getSegmentZKMetadata(table, segmentName, null);
+      if (metadata.isReplicateMode()) {
+        if (!isLeader(llcSegment.getTableName()) || !_helixManager.isConnected()) {
+          return SegmentCompletionProtocol.RESP_NOT_LEADER;
+        }
+        if (metadata.getStatus() != Status.IN_PROGRESS
+            || !_segmentManager.isReplicateRequestAuthorized(table, metadata, reqParams)) {
+          return SegmentCompletionProtocol.RESP_DISCARD;
+        }
+        _segmentManager.stopReplicateConsumer(llcSegment, reqParams.getInstanceId(), reqParams.getReplicateFence());
+        return SegmentCompletionProtocol.RESP_PROCESSED;
+      }
+      if (reqParams.getReplicateFence() != null) {
+        return SegmentCompletionProtocol.RESP_DISCARD;
+      }
+    }
+    if (entry != null && entry.fsm().isImmutableSegmentCreated()) {
       LOGGER.warn("Segment {} cannot build is a false alert", segmentName);
       return SegmentCompletionProtocol.RESP_DISCARD;
     }
-    _segmentManager.reduceSegmentSizeAndReset(new LLCSegmentName(reqParams.getSegmentName()), reqParams.getNumRows());
-    _fsmMap.remove(segmentName);
+    _segmentManager.reduceSegmentSizeAndReset(llcSegment, reqParams.getNumRows());
+    if (entry != null) {
+      _fsmMap.remove(segmentName, entry);
+    }
     return SegmentCompletionProtocol.RESP_PROCESSED;
   }
 
@@ -274,18 +348,22 @@ public class SegmentCompletionManager {
     }
     final String instanceId = reqParams.getInstanceId();
     final String reason = reqParams.getReason();
-    SegmentCompletionFSM fsm = null;
+    FsmEntry entry = null;
     SegmentCompletionProtocol.Response response = SegmentCompletionProtocol.RESP_FAILED;
     try {
-      fsm = lookupOrCreateFsm(segmentName, SegmentCompletionProtocol.MSG_TYPE_STOPPED_CONSUMING);
+      entry = lookupOrCreateFsm(segmentName, reqParams, SegmentCompletionProtocol.MSG_TYPE_STOPPED_CONSUMING);
+      if (entry == null) {
+        return SegmentCompletionProtocol.RESP_PROCESSED;
+      }
+      SegmentCompletionFSM fsm = entry.fsm();
       StreamPartitionMsgOffset offset = parseOffset(fsm, segmentName, reqParams.getStreamPartitionMsgOffset());
       response = fsm.stoppedConsuming(instanceId, offset, reason);
     } catch (Exception e) {
       LOGGER.error("Caught exception in segmentStoppedConsuming for segment {}", segmentNameStr, e);
     }
-    if (fsm != null && fsm.isDone()) {
-      LOGGER.info("Removing FSM (if present):{}", fsm.toString());
-      _fsmMap.remove(segmentNameStr);
+    if (entry != null && entry.fsm().isDone()) {
+      LOGGER.info("Removing FSM (if present): {}", entry.fsm());
+      _fsmMap.remove(segmentNameStr, entry);
     }
     return response;
   }
@@ -304,17 +382,32 @@ public class SegmentCompletionManager {
     if (!isLeader(tableName) || !_helixManager.isConnected()) {
       return SegmentCompletionProtocol.RESP_NOT_LEADER;
     }
-    SegmentCompletionFSM fsm = null;
+    FsmEntry entry = null;
     SegmentCompletionProtocol.Response response = SegmentCompletionProtocol.RESP_FAILED;
     try {
-      fsm = lookupOrCreateFsm(segmentName, SegmentCompletionProtocol.MSG_TYPE_COMMIT);
+      if (reqParams.getReplicateFence() != null) {
+        String realtimeTable = TableNameBuilder.REALTIME.tableNameWithType(tableName);
+        SegmentZKMetadata metadata = _segmentManager.getSegmentZKMetadata(realtimeTable, segmentNameStr, null);
+        if (metadata.getStatus() == Status.DONE && metadata.isReplicateMode()) {
+          return _segmentManager.isReplicateRequestAuthorized(realtimeTable, metadata, reqParams)
+                  && committingSegmentDescriptor.getSegmentMetadata() != null
+                  && metadata.getCrc() == committingSegmentDescriptor.getSegmentMetadata().getCrc()
+                  && Objects.equals(metadata.getEndOffset(), reqParams.getStreamPartitionMsgOffset())
+              ? SegmentCompletionProtocol.RESP_COMMIT_SUCCESS : SegmentCompletionProtocol.RESP_FAILED;
+        }
+      }
+      entry = lookupOrCreateFsm(segmentName, reqParams, SegmentCompletionProtocol.MSG_TYPE_COMMIT);
+      if (entry == null) {
+        return SegmentCompletionProtocol.RESP_FAILED;
+      }
+      SegmentCompletionFSM fsm = entry.fsm();
       response = fsm.segmentCommitEnd(reqParams, committingSegmentDescriptor);
     } catch (Exception e) {
       LOGGER.error("Caught exception in segmentCommitEnd for segment {}", segmentNameStr, e);
     }
-    if (fsm != null && fsm.isDone()) {
-      LOGGER.info("Removing FSM (if present):{}", fsm.toString());
-      _fsmMap.remove(segmentNameStr);
+    if (entry != null && entry.fsm().isDone()) {
+      LOGGER.info("Removing FSM (if present): {}", entry.fsm());
+      _fsmMap.remove(segmentNameStr, entry);
     }
 
     return response;

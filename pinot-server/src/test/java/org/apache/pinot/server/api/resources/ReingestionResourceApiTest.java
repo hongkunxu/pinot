@@ -28,9 +28,11 @@ import javax.ws.rs.client.Entity;
 import javax.ws.rs.core.Response;
 import org.apache.pinot.common.metadata.segment.SegmentZKMetadata;
 import org.apache.pinot.common.metrics.ServerMeter;
+import org.apache.pinot.common.utils.FileUploadDownloadClient;
 import org.apache.pinot.common.utils.LLCSegmentName;
 import org.apache.pinot.core.data.manager.realtime.RealtimeTableDataManager;
 import org.apache.pinot.server.api.BaseResourceTest;
+import org.apache.pinot.spi.stream.PermanentConsumerException;
 import org.apache.pinot.spi.utils.CommonConstants.Segment.Realtime.Status;
 import org.mockito.stubbing.Answer;
 import org.testng.annotations.DataProvider;
@@ -58,6 +60,37 @@ public class ReingestionResourceApiTest extends BaseResourceTest {
   /// Table availability when a queued re-ingestion starts.
   private enum TableState {
     AVAILABLE, REMOVED, SHUT_DOWN
+  }
+
+  @Test
+  public void testReplicateReplayReportsTypedTerminalFailureAcrossRequests() {
+    String segmentName = segmentName(0);
+    String incarnation = "terminal-replay";
+    SegmentZKMetadata metadata = segmentMetadata(segmentName);
+    metadata.setReplicateMode(true);
+    metadata.setReplicateIncarnation(incarnation);
+    RealtimeTableDataManager dataManager = mock(RealtimeTableDataManager.class);
+    when(dataManager.fetchZKMetadata(segmentName)).thenReturn(metadata);
+    when(dataManager.fetchZKMetadataNullable(segmentName)).thenReturn(metadata);
+    when(dataManager.fetchIndexLoadingConfig())
+        .thenThrow(new IllegalStateException("Wrapped failure", new PermanentConsumerException("Typed failure")));
+    _tableDataManagerMap.put(REINGESTION_REALTIME_TABLE_NAME, dataManager);
+    try {
+      try (Response response = postReplicateReplay(segmentName, incarnation)) {
+        assertThat(response.getStatus()).isEqualTo(Response.Status.OK.getStatusCode());
+      }
+      waitForCondition(() -> !getJobs().contains(segmentName), "terminal replay to finish", 10, 10_000);
+      try (Response response = postReplicateReplay(segmentName, incarnation)) {
+        assertThat(response.getStatus()).isEqualTo(422);
+        assertThat(response.readEntity(String.class)).isEqualTo("REPLAY_INPUT_BLOCKED");
+      }
+      try (Response response = postReplicateReplay(segmentName, "other-incarnation")) {
+        assertThat(response.getStatus()).isEqualTo(Response.Status.CONFLICT.getStatusCode());
+      }
+      verify(dataManager).fetchIndexLoadingConfig();
+    } finally {
+      _tableDataManagerMap.remove(REINGESTION_REALTIME_TABLE_NAME);
+    }
   }
 
   @Test
@@ -235,6 +268,12 @@ public class ReingestionResourceApiTest extends BaseResourceTest {
     try (Response response = _webTarget.path("/reingestSegment/" + segmentName).request().post(Entity.json(""))) {
       return response.getStatus();
     }
+  }
+
+  private Response postReplicateReplay(String segmentName, String incarnation) {
+    return _webTarget.path("/reingestSegment/" + segmentName).request()
+        .header(FileUploadDownloadClient.CustomHeaders.REPLICATE_SEGMENT_INCARNATION, incarnation)
+        .post(Entity.json(""));
   }
 
   private String getJobs() {

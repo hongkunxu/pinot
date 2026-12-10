@@ -25,6 +25,7 @@ import java.io.FileReader;
 import java.io.IOException;
 import java.io.InputStream;
 import java.lang.reflect.Method;
+import java.net.URI;
 import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.HashMap;
@@ -37,16 +38,24 @@ import javax.ws.rs.core.HttpHeaders;
 import javax.ws.rs.core.Response;
 import org.apache.commons.io.FileUtils;
 import org.apache.commons.lang3.tuple.Pair;
+import org.apache.pinot.common.metadata.segment.SegmentZKMetadata;
+import org.apache.pinot.common.utils.LLCSegmentName;
 import org.apache.pinot.common.utils.TarCompressionUtils;
+import org.apache.pinot.common.utils.URIUtils;
 import org.apache.pinot.controller.ControllerConf;
+import org.apache.pinot.controller.api.access.AccessControl;
+import org.apache.pinot.controller.api.access.AccessControlFactory;
 import org.apache.pinot.controller.api.exception.ControllerApplicationException;
 import org.apache.pinot.controller.api.upload.SegmentMetadataInfo;
+import org.apache.pinot.controller.helix.core.PinotHelixResourceManager;
+import org.apache.pinot.controller.util.SegmentArtifactUtils;
 import org.apache.pinot.segment.local.constants.SegmentUploadConstants;
 import org.apache.pinot.spi.config.table.TableType;
 import org.apache.pinot.spi.crypt.NoOpPinotCrypter;
 import org.apache.pinot.spi.crypt.PinotCrypterFactory;
 import org.apache.pinot.spi.env.PinotConfiguration;
 import org.apache.pinot.spi.utils.CommonConstants;
+import org.apache.pinot.spi.utils.CommonConstants.Segment.Realtime.Status;
 import org.glassfish.jersey.media.multipart.BodyPart;
 import org.glassfish.jersey.media.multipart.FormDataBodyPart;
 import org.glassfish.jersey.media.multipart.FormDataMultiPart;
@@ -62,9 +71,11 @@ import static org.mockito.Mockito.doThrow;
 import static org.mockito.Mockito.mock;
 import static org.mockito.Mockito.times;
 import static org.mockito.Mockito.verify;
+import static org.mockito.Mockito.verifyNoInteractions;
 import static org.mockito.Mockito.when;
 import static org.testng.Assert.assertEquals;
 import static org.testng.Assert.assertNull;
+import static org.testng.Assert.expectThrows;
 
 
 public class PinotSegmentUploadDownloadRestletResourceTest {
@@ -81,6 +92,51 @@ public class PinotSegmentUploadDownloadRestletResourceTest {
   private File _encryptedFile;
   private File _decryptedFile;
   private File _tempDir;
+
+  @Test
+  public void testReplicateDownloadSelectsOnlyThePublishedAttempt() {
+    PinotSegmentUploadDownloadRestletResource resource = new PinotSegmentUploadDownloadRestletResource();
+    PinotHelixResourceManager resourceManager = mock(PinotHelixResourceManager.class);
+    resource._pinotHelixResourceManager = resourceManager;
+    URI dataDir = URI.create("file:/segments");
+    String controller = "http://controller:9000";
+    String segmentName = new LLCSegmentName(TABLE_NAME, 0, 0, 1_000L).getSegmentName();
+    URI logical = URIUtils.getUri(dataDir.toString(), TABLE_NAME, URIUtils.encode(segmentName));
+    String selectedName =
+        SegmentArtifactUtils.getArtifactFileName(SegmentArtifactUtils.createAttemptUri(logical, true));
+    String loserName = SegmentArtifactUtils.getArtifactFileName(SegmentArtifactUtils.createAttemptUri(logical, false));
+    SegmentZKMetadata metadata = new SegmentZKMetadata(segmentName);
+    metadata.setReplicateMode(true);
+    metadata.setStatus(Status.DONE);
+    metadata.setDownloadUrl(URIUtils.constructDownloadUrl(controller, TABLE_NAME, selectedName));
+    when(resourceManager.getSegmentZKMetadata(TABLE_NAME + "_REALTIME", segmentName)).thenReturn(metadata);
+
+    assertEquals(resource.resolveReplicaArtifactFileName(TABLE_NAME, segmentName, dataDir, controller), selectedName);
+    assertEquals(resource.resolveReplicaArtifactFileName(TABLE_NAME, selectedName, dataDir, controller), selectedName);
+    assertEquals(expectThrows(ControllerApplicationException.class,
+        () -> resource.resolveReplicaArtifactFileName(TABLE_NAME, loserName, dataDir, controller))
+        .getResponse().getStatus(), Response.Status.NOT_FOUND.getStatusCode());
+
+    metadata.setDownloadUrl(URIUtils.constructDownloadUrl("http://other:9000", TABLE_NAME, selectedName));
+    assertEquals(expectThrows(ControllerApplicationException.class,
+        () -> resource.resolveReplicaArtifactFileName(TABLE_NAME, segmentName, dataDir, controller))
+        .getResponse().getStatus(), Response.Status.NOT_FOUND.getStatusCode());
+  }
+
+  @Test
+  public void testReplicateDownloadAuthorizesBeforeLookingUpMetadata() {
+    PinotSegmentUploadDownloadRestletResource resource = new PinotSegmentUploadDownloadRestletResource();
+    PinotHelixResourceManager resourceManager = mock(PinotHelixResourceManager.class);
+    resource._pinotHelixResourceManager = resourceManager;
+    resource._accessControlFactory = mock(AccessControlFactory.class);
+    when(resource._accessControlFactory.create()).thenReturn(mock(AccessControl.class));
+    String segmentName = new LLCSegmentName(TABLE_NAME, 0, 0, 1_000L).getSegmentName();
+
+    assertEquals(expectThrows(ControllerApplicationException.class,
+        () -> resource.downloadSegment(TABLE_NAME, URIUtils.encode(segmentName), mock(HttpHeaders.class)))
+        .getResponse().getStatus(), Response.Status.FORBIDDEN.getStatusCode());
+    verifyNoInteractions(resourceManager);
+  }
 
   @BeforeMethod
   public void setUp() throws IOException {

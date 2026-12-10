@@ -71,6 +71,7 @@ import org.apache.commons.io.IOUtils;
 import org.apache.commons.lang3.StringUtils;
 import org.apache.commons.lang3.tuple.ImmutablePair;
 import org.apache.commons.lang3.tuple.Pair;
+import org.apache.pinot.common.metadata.segment.SegmentZKMetadata;
 import org.apache.pinot.common.metrics.ControllerGauge;
 import org.apache.pinot.common.metrics.ControllerMeter;
 import org.apache.pinot.common.metrics.ControllerMetrics;
@@ -80,6 +81,7 @@ import org.apache.pinot.common.restlet.resources.StartReplaceSegmentsRequest;
 import org.apache.pinot.common.utils.DatabaseUtils;
 import org.apache.pinot.common.utils.FileUploadDownloadClient;
 import org.apache.pinot.common.utils.FileUploadDownloadClient.FileUploadType;
+import org.apache.pinot.common.utils.LLCSegmentName;
 import org.apache.pinot.common.utils.TarCompressionUtils;
 import org.apache.pinot.common.utils.URIUtils;
 import org.apache.pinot.common.utils.UploadedRealtimeSegmentName;
@@ -96,6 +98,7 @@ import org.apache.pinot.controller.api.upload.SegmentValidationUtils;
 import org.apache.pinot.controller.api.upload.ZKOperator;
 import org.apache.pinot.controller.helix.core.PinotHelixResourceManager;
 import org.apache.pinot.controller.helix.core.retention.RetentionManager;
+import org.apache.pinot.controller.util.SegmentArtifactUtils;
 import org.apache.pinot.controller.validation.ResourceUtilizationManager;
 import org.apache.pinot.controller.validation.StorageQuotaChecker;
 import org.apache.pinot.controller.validation.UtilizationChecker;
@@ -114,6 +117,7 @@ import org.apache.pinot.spi.crypt.PinotCrypterFactory;
 import org.apache.pinot.spi.filesystem.PinotFS;
 import org.apache.pinot.spi.filesystem.PinotFSFactory;
 import org.apache.pinot.spi.utils.CommonConstants;
+import org.apache.pinot.spi.utils.CommonConstants.Segment.Realtime.Status;
 import org.apache.pinot.spi.utils.JsonUtils;
 import org.apache.pinot.spi.utils.builder.TableNameBuilder;
 import org.glassfish.grizzly.http.server.Request;
@@ -192,15 +196,19 @@ public class PinotSegmentUploadDownloadRestletResource {
           Response.Status.FORBIDDEN);
     }
     segmentName = URIUtils.decode(segmentName);
-    URI dataDirURI = ControllerFilePathProvider.getInstance().getDataDirURI();
+    ControllerFilePathProvider provider = ControllerFilePathProvider.getInstance();
+    URI dataDirURI = provider.getDataDirURI();
+    String artifactFileName = resolveReplicaArtifactFileName(tableName, segmentName, dataDirURI, provider.getVip());
+    String fileTableName = artifactFileName != null ? TableNameBuilder.extractRawTableName(tableName) : tableName;
+    String fileName = artifactFileName != null ? artifactFileName : segmentName;
     Response.ResponseBuilder builder = Response.ok();
     File segmentFile;
     // If the segment file is local, just use it as the return entity; otherwise copy it from remote to local first.
     if (CommonConstants.Segment.LOCAL_SEGMENT_SCHEME.equals(dataDirURI.getScheme())) {
       File dataDir = new File(dataDirURI);
-      File tableDir = org.apache.pinot.common.utils.FileUtils.concatAndValidateFile(dataDir, tableName,
+      File tableDir = org.apache.pinot.common.utils.FileUtils.concatAndValidateFile(dataDir, fileTableName,
           "Invalid table name: %s", tableName);
-      segmentFile = org.apache.pinot.common.utils.FileUtils.concatAndValidateFile(tableDir, segmentName,
+      segmentFile = org.apache.pinot.common.utils.FileUtils.concatAndValidateFile(tableDir, fileName,
           "Invalid segment name: %s", segmentName);
 
       if (!segmentFile.exists()) {
@@ -222,7 +230,7 @@ public class PinotSegmentUploadDownloadRestletResource {
         }
       });
     } else {
-      URI remoteSegmentFileURI = URIUtils.getUri(dataDirURI.toString(), tableName, URIUtils.encode(segmentName));
+      URI remoteSegmentFileURI = URIUtils.getUri(dataDirURI.toString(), fileTableName, URIUtils.encode(fileName));
       PinotFS pinotFS = PinotFSFactory.create(dataDirURI.getScheme());
       if (!pinotFS.exists(remoteSegmentFileURI)) {
         throw new ControllerApplicationException(LOGGER,
@@ -256,6 +264,44 @@ public class PinotSegmentUploadDownloadRestletResource {
     builder.header(HttpHeaders.CONTENT_DISPOSITION, "attachment; filename=" + segmentFile.getName());
     builder.header(HttpHeaders.CONTENT_LENGTH, segmentFile.length());
     return builder.build();
+  }
+
+  @VisibleForTesting
+  @Nullable
+  String resolveReplicaArtifactFileName(String tableName, String requestedName, URI dataDir, String controllerVip) {
+    String artifactLogicalName = SegmentArtifactUtils.getLogicalSegmentName(requestedName);
+    String logicalName = artifactLogicalName != null ? artifactLogicalName : requestedName;
+    LLCSegmentName llcSegmentName = LLCSegmentName.of(logicalName);
+    String rawTableName = TableNameBuilder.extractRawTableName(tableName);
+    if (llcSegmentName != null && rawTableName.equals(llcSegmentName.getTableName())
+        && !TableNameBuilder.isOfflineTableResource(tableName)) {
+      SegmentZKMetadata metadata =
+          _pinotHelixResourceManager.getSegmentZKMetadata(TableNameBuilder.REALTIME.tableNameWithType(rawTableName),
+              logicalName);
+      if (metadata != null && metadata.isReplicateMode()) {
+        if (metadata.getStatus() != Status.DONE) {
+          throw unavailableArtifact();
+        }
+        URI canonicalArtifact =
+            SegmentArtifactUtils.getOwnedArtifactUri(dataDir.toString(), rawTableName, metadata, controllerVip);
+        if (canonicalArtifact == null) {
+          throw unavailableArtifact();
+        }
+        String fileName = SegmentArtifactUtils.getArtifactFileName(canonicalArtifact);
+        if (artifactLogicalName == null || requestedName.equals(fileName)) {
+          return fileName;
+        }
+        throw unavailableArtifact();
+      }
+    }
+    if (artifactLogicalName != null) {
+      throw unavailableArtifact();
+    }
+    return null;
+  }
+
+  private static ControllerApplicationException unavailableArtifact() {
+    return new ControllerApplicationException(LOGGER, "Segment artifact is unavailable", Response.Status.NOT_FOUND);
   }
 
   private SuccessResponse uploadSegment(@Nullable String tableName, TableType tableType,
@@ -503,21 +549,7 @@ public class PinotSegmentUploadDownloadRestletResource {
       tempTarFile = new File(provider.getFileUploadTempDir(), tempFileName);
       tempSegmentDir = new File(provider.getUntarredFileTempDir(), tempFileName);
 
-      long segmentSizeInBytes;
       createSegmentFileFromMultipart(multiPart, tempTarFile);
-      PinotFS pinotFS = null;
-      try {
-        URI segmentURI = new URI(sourceDownloadURIStr);
-        pinotFS = PinotFSFactory.create(segmentURI.getScheme());
-        segmentSizeInBytes = pinotFS.length(segmentURI);
-      } catch (Exception e) {
-        segmentSizeInBytes = -1;
-        LOGGER.warn("Could not fetch segment size for metadata push", e);
-      } finally {
-        if (pinotFS != null) {
-          pinotFS.close();
-        }
-      }
 
       String metadataProviderClass = DefaultMetadataExtractor.class.getName();
       SegmentMetadata segmentMetadata = getSegmentMetadata(tempTarFile, tempSegmentDir, metadataProviderClass);
@@ -544,7 +576,8 @@ public class PinotSegmentUploadDownloadRestletResource {
 
       ZKOperator zkOperator = new ZKOperator(_pinotHelixResourceManager, _controllerConf, _controllerMetrics);
       zkOperator.completeReingestedSegmentOperations(realtimeTableName, segmentMetadata, finalSegmentLocationURI,
-          sourceDownloadURIStr, segmentDownloadURIStr, segmentSizeInBytes);
+          sourceDownloadURIStr, segmentDownloadURIStr, tempTarFile,
+          headers.getHeaderString(FileUploadDownloadClient.CustomHeaders.REPLICATE_SEGMENT_INCARNATION));
 
       return new SuccessResponse(
           "Successfully uploaded reingested segment: " + segmentName + " of table: " + realtimeTableName);
