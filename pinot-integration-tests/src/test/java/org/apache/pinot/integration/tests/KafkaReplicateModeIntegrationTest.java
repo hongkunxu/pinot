@@ -42,9 +42,14 @@ import org.apache.helix.HelixManagerFactory;
 import org.apache.helix.InstanceType;
 import org.apache.helix.model.ExternalView;
 import org.apache.helix.model.IdealState;
+import org.apache.kafka.clients.admin.AdminClient;
+import org.apache.kafka.clients.admin.AdminClientConfig;
+import org.apache.kafka.clients.admin.OffsetSpec;
+import org.apache.kafka.clients.admin.RecordsToDelete;
 import org.apache.kafka.clients.producer.KafkaProducer;
 import org.apache.kafka.clients.producer.ProducerConfig;
 import org.apache.kafka.clients.producer.ProducerRecord;
+import org.apache.kafka.common.TopicPartition;
 import org.apache.kafka.common.serialization.ByteArraySerializer;
 import org.apache.pinot.common.assignment.ReplicateModeAssignmentUtils;
 import org.apache.pinot.common.metadata.segment.SegmentZKMetadata;
@@ -218,6 +223,89 @@ public class KafkaReplicateModeIntegrationTest extends BaseClusterIntegrationTes
       dropRealtimeTable(rawTable);
     }
     assertFalse(Files.exists(Path.of(artifact)), "Dropping the table left the canonical artifact in the live store");
+  }
+
+  @DataProvider
+  public Object[][] healthyCommitRetentionCases() {
+    return new Object[][]{{false, false}, {true, false}, {true, true}};
+  }
+
+  @Test(dataProvider = "healthyCommitRetentionCases")
+  public void testHealthyCommitAfterKafkaPrefixTrim(boolean pauseless, boolean trimAfterFreeze)
+      throws Exception {
+    String rawTable = "replicateTrim" + (pauseless ? "Pauseless" : "Blocking") + (trimAfterFreeze ? "AfterFreeze" : "");
+    String table = addReplicateTable(rawTable, pauseless);
+    try {
+      String segment = segmentAtSequence(table, 0);
+      String owner = awaitConsumer(table, segment);
+      SegmentZKMetadata initial = _helixResourceManager.getSegmentZKMetadata(table, segment);
+      assertEquals(initial.getStartOffset(), "0");
+      produceRows(0, ROWS_PER_PHASE);
+      awaitExactRows(rawTable, ROWS_PER_PHASE, false);
+
+      BaseServerStarter ownerServer = _serverStarters.stream().filter(s -> s.getInstanceId().equals(owner))
+          .findFirst().orElseThrow();
+      RealtimeTableDataManager ownerTableManager = (RealtimeTableDataManager) ownerServer.getServerInstance()
+          .getInstanceDataManager().getTableDataManager(table);
+      TestUtils.waitForCondition(() -> consumerAtOffset(ownerTableManager, segment, ROWS_PER_PHASE), 100L, WAIT_MS,
+          "The healthy owner did not consume the full range", Duration.ofSeconds(10));
+
+      if (trimAfterFreeze) {
+        // Hold the original owner after it freezes the range but before it builds the artifact.
+        Semaphore buildSemaphore = ownerTableManager.getSegmentBuildSemaphore();
+        assertNotNull(buildSemaphore);
+        int permits = buildSemaphore.availablePermits();
+        assertTrue(permits > 0 && buildSemaphore.tryAcquire(permits, 5, TimeUnit.SECONDS));
+        try {
+          getOrCreateAdminClient().getTableClient().forceCommit(table);
+          TestUtils.waitForCondition(
+              () -> _helixResourceManager.getSegmentZKMetadata(table, segment).getStatus() == COMMITTING, 100L,
+              WAIT_MS, "Pauseless did not freeze the original range", Duration.ofSeconds(10));
+          trimKafkaPrefix(ROWS_PER_PHASE / 2);
+        } finally {
+          buildSemaphore.release(permits);
+        }
+      } else {
+        trimKafkaPrefix(ROWS_PER_PHASE / 2);
+        getOrCreateAdminClient().getTableClient().forceCommit(table);
+      }
+
+      TestUtils.waitForCondition(() -> _helixResourceManager.getSegmentZKMetadata(table, segment).getStatus() == DONE,
+          100L, WAIT_MS, "The healthy owner did not commit after Kafka trimmed the prefix", Duration.ofSeconds(10));
+      SegmentZKMetadata completed = _helixResourceManager.getSegmentZKMetadata(table, segment);
+      assertEquals(completed.getReplicateSealedOwner(), owner);
+      assertEquals(completed.getStartOffset(), initial.getStartOffset());
+      assertEquals(completed.getEndOffset(), Integer.toString(ROWS_PER_PHASE));
+      assertEquals(completed.getTotalDocs(), (long) ROWS_PER_PHASE);
+      String artifactName = SegmentArtifactUtils.getReferencedFileName(completed);
+      assertNotNull(artifactName);
+      assertTrue(artifactName.startsWith(segment + ".commit."));
+      URI artifact = SegmentArtifactUtils.getOwnedArtifactUri(_controllerConfig.getDataDir(), rawTable, completed,
+          _controllerConfig.generateVipUrl());
+      assertNotNull(artifact);
+      assertTrue(Files.isRegularFile(Path.of(artifact)));
+      TestUtils.waitForCondition(() -> hasOnlineReplicas(table, segment, 3), 100L, WAIT_MS,
+          "The committed range did not load on all three Servers", Duration.ofSeconds(10));
+      String successor = segmentAtSequence(table, 1);
+      awaitConsumer(table, successor);
+      assertEquals(_helixResourceManager.getSegmentZKMetadata(table, successor).getStartOffset(),
+          completed.getEndOffset());
+      awaitExactRows(rawTable, ROWS_PER_PHASE, false);
+    } finally {
+      dropRealtimeTable(rawTable);
+    }
+  }
+
+  private void trimKafkaPrefix(long earliestOffset)
+      throws Exception {
+    TopicPartition partition = new TopicPartition(_topic, 0);
+    try (AdminClient admin = AdminClient.create(Map.of(AdminClientConfig.BOOTSTRAP_SERVERS_CONFIG,
+        getKafkaBrokerList()))) {
+      admin.deleteRecords(Map.of(partition, RecordsToDelete.beforeOffset(earliestOffset))).all()
+          .get(10, TimeUnit.SECONDS);
+      assertEquals(admin.listOffsets(Map.of(partition, OffsetSpec.earliest())).partitionResult(partition)
+          .get(10, TimeUnit.SECONDS).offset(), earliestOffset);
+    }
   }
 
   @Test

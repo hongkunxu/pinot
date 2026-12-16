@@ -869,7 +869,6 @@ public class PinotLLCRealtimeSegmentManager implements PinotClusterConfigChangeL
     Map<InstancePartitionsType, InstancePartitions> partitions = Map.of(InstancePartitionsType.CONSUMING,
         instancePartitions);
     SegmentZKMetadata successor = null;
-    boolean verified = false;
     for (int attempt = 0; attempt < 5; attempt++) {
       Stat metadataStat = new Stat();
       SegmentZKMetadata current = getSegmentZKMetadata(table, segment, metadataStat);
@@ -886,10 +885,12 @@ public class PinotLLCRealtimeSegmentManager implements PinotClusterConfigChangeL
       Preconditions.checkState(isConsumingOwner(idealState, segment, owner), "Consumer changed for segment %s",
           segment);
 
-      if (!verified) {
-        verifyReplicateRange(current, stream, descriptor.getNextOffset());
-        verified = true;
-      }
+      // The owner already consumed the range. Check offset ordering without requiring it to remain replayable.
+      StreamPartitionMsgOffsetFactory offsets =
+          StreamConsumerFactoryProvider.create(stream).createStreamMsgOffsetFactory();
+      Preconditions.checkArgument(offsets.create(descriptor.getNextOffset()).compareTo(
+              offsets.create(current.getStartOffset())) >= 0,
+          "End offset precedes the start offset for segment %s", segment);
       current.setReplicateSealedOwner(owner);
       idealState.getRecord().getSimpleFields().remove(REPLICATE_BLOCKED_PREFIX + segment);
       Set<String> pending = getReplicatePendingSegments(idealState);
@@ -1077,9 +1078,6 @@ public class PinotLLCRealtimeSegmentManager implements PinotClusterConfigChangeL
       Preconditions.checkState(expectedStatus == Status.COMMITTING
               && Objects.equals(segmentZKMetadata.getEndOffset(), committingSegmentDescriptor.getNextOffset()),
           "Only the frozen Pauseless range may use standalone publication for %s", segmentName);
-      TableConfig tableConfig = getTableConfig(realtimeTableName);
-      verifyReplicateRange(segmentZKMetadata, IngestionConfigUtils.getStreamConfigs(tableConfig).get(0),
-          segmentZKMetadata.getEndOffset());
       updateReplicateDoneMetadata(realtimeTableName, segmentZKMetadata, committingSegmentDescriptor);
       persistSegmentZKMetadata(realtimeTableName, segmentZKMetadata, stat.getVersion());
       _helixResourceManager.sendSegmentRefreshMessage(realtimeTableName, segmentName, false, true);

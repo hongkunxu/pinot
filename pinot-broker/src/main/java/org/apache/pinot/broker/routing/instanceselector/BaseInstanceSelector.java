@@ -181,14 +181,11 @@ public abstract class BaseInstanceSelector implements InstanceSelector {
     for (String segment : onlineSegments) {
       Map<String, String> assignment = idealStateAssignment.get(segment);
       assert assignment != null;
-      Map<String, String> observed = externalViewAssignment.get(segment);
-      boolean potentialNew = isPotentialNewSegment(assignment, observed);
-      boolean resolveMode = replicateRouting && (potentialNew || hasUnconfirmedOnlineReplica(assignment, observed))
-          && LLCSegmentName.of(segment) != null;
-      if (potentialNew || resolveMode) {
-        segmentsToRead.add(segment);
+      if (!isPotentialNewSegment(assignment, externalViewAssignment.get(segment))) {
+        continue;
       }
-      if (resolveMode) {
+      segmentsToRead.add(segment);
+      if (replicateRouting && LLCSegmentName.of(segment) != null) {
         _segmentsAwaitingMode.add(segment);
       }
     }
@@ -205,9 +202,7 @@ public abstract class BaseInstanceSelector implements InstanceSelector {
         _replicateModeBySegment.put(segment, segmentZKMetadata.isReplicateMode());
       }
       long creationTimeMs = SegmentUtils.getSegmentCreationTimeMs(segmentZKMetadata);
-      if ((!replicateRouting || isPotentialNewSegment(idealStateAssignment.get(segment),
-          externalViewAssignment.get(segment)))
-          && InstanceSelector.isNewSegment(creationTimeMs, currentTimeMs, _newSegmentExpirationTimeInSeconds * 1000)) {
+      if (InstanceSelector.isNewSegment(creationTimeMs, currentTimeMs, _newSegmentExpirationTimeInSeconds * 1000)) {
         newSegmentCreationTimeMap.put(segment, creationTimeMs);
       }
     }
@@ -236,24 +231,6 @@ public abstract class BaseInstanceSelector implements InstanceSelector {
 
   private static boolean isConsumingSingleton(Map<String, String> assignment) {
     return assignment.size() == 1 && assignment.containsValue(SegmentStateModel.CONSUMING);
-  }
-
-  /// Returns whether native routing could use a copy of a non-consuming segment before it reaches ONLINE in both IS
-  /// and EV. An EV CONSUMING entry can belong to an earlier owner that has yet to load the committed range.
-  private static boolean hasUnconfirmedOnlineReplica(Map<String, String> assignment,
-      @Nullable Map<String, String> observed) {
-    if (observed == null || isConsumingSingleton(assignment)) {
-      return false;
-    }
-    for (Map.Entry<String, String> entry : observed.entrySet()) {
-      String desired = assignment.get(entry.getKey());
-      String actual = entry.getValue();
-      if (SegmentGroupsBuilder.isOnlineForRouting(desired) && SegmentGroupsBuilder.isOnlineForRouting(actual)
-          && (!SegmentStateModel.ONLINE.equals(desired) || !SegmentStateModel.ONLINE.equals(actual))) {
-        return true;
-      }
-    }
-    return false;
   }
 
   /// Returns whether a segment is qualified as a new segment.
@@ -306,20 +283,7 @@ public abstract class BaseInstanceSelector implements InstanceSelector {
     for (String segment : onlineSegments) {
       Map<String, String> idealStateInstanceStateMap = idealStateAssignment.get(segment);
       assert idealStateInstanceStateMap != null;
-      Map<String, String> observed = externalViewAssignment.get(segment);
-      if (replicateRouting
-          && (_segmentsAwaitingMode.contains(segment) || Boolean.TRUE.equals(_replicateModeBySegment.get(segment)))
-          && hasUnconfirmedOnlineReplica(idealStateInstanceStateMap, observed)) {
-        Map<String, String> readyReplicas = new HashMap<>();
-        observed.forEach((instance, state) -> {
-          if (SegmentStateModel.ONLINE.equals(state)
-              && SegmentStateModel.ONLINE.equals(idealStateInstanceStateMap.get(instance))) {
-            readyReplicas.put(instance, state);
-          }
-        });
-        observed = readyReplicas;
-      }
-      segmentGroupsBuilder.addSegment(segment, idealStateInstanceStateMap, observed);
+      segmentGroupsBuilder.addSegment(segment, idealStateInstanceStateMap, externalViewAssignment.get(segment));
     }
     if (_emitSinglePoolSegmentsMetric) {
       _brokerMetrics.addMeteredTableValue(_tableNameWithType, BrokerMeter.SINGLE_POOL_SEGMENTS,
@@ -484,8 +448,7 @@ public abstract class BaseInstanceSelector implements InstanceSelector {
       if (potentialNew) {
         newSegmentCreationTimeMap.put(segment, creationTimeMs);
       }
-      if (replicateRouting && !_replicateModeBySegment.containsKey(segment)
-          && (potentialNew || hasUnconfirmedOnlineReplica(assignment, observed))
+      if (replicateRouting && potentialNew && !_replicateModeBySegment.containsKey(segment)
           && LLCSegmentName.of(segment) != null) {
         segmentsToResolve.add(segment);
       }

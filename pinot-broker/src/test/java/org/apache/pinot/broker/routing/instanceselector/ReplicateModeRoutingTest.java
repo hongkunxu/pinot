@@ -93,7 +93,7 @@ public class ReplicateModeRoutingTest {
   }
 
   @Test(dataProvider = "selectorTypes")
-  public void testRolloverRetiresPredecessorAndKeepsSuccessorOptional(String type) {
+  public void testRolloverKeepsPredecessorQueryableAndSuccessorOptional(String type) {
     String predecessor = new LLCSegmentName("testTable", 0, 0, NOW_MS).getSegmentName();
     String successor = new LLCSegmentName("testTable", 0, 1, NOW_MS).getSegmentName();
     saveMode(predecessor, true);
@@ -106,38 +106,37 @@ public class ReplicateModeRoutingTest {
     _externalView.setStateMap(predecessor, Map.of(A, CONSUMING));
     _idealState.setInstanceStateMap(successor, Map.of(A, CONSUMING));
     refresh(selector);
-    assertEquals(selector.selectOnAllInstances(List.of(predecessor, successor)).getOptionalSegments(),
-        List.of(successor));
-    assertEquals(selector.select(new BrokerRequest(), List.of(predecessor), 0).getUnavailableSegments(),
-        List.of(predecessor));
-    assertEquals(initSelector(type).select(new BrokerRequest(), List.of(predecessor), 0).getUnavailableSegments(),
-        List.of(predecessor));
+    for (BaseInstanceSelector currentSelector : List.of(selector, initSelector(type))) {
+      assertReadyReplica(currentSelector, predecessor, A);
+      assertEquals(currentSelector.selectOnAllInstances(List.of(predecessor, successor)).getOptionalSegments(),
+          List.of(successor));
+    }
   }
 
   @Test(dataProvider = "selectorTypes")
-  public void testBrokerRestartRejectsStaleConsumingFormerOwnerDuringFanout(String type) {
+  public void testBrokerRestartRoutesConsumingReplicaDuringFanout(String type) {
     String segment = new LLCSegmentName("testTable", 0, 0, NOW_MS).getSegmentName();
     saveMode(segment, true);
     _idealState.setInstanceStateMap(segment, Map.of(A, ONLINE, B, ONLINE, C, ONLINE));
-    _externalView.setStateMap(segment, Map.of(A, CONSUMING, B, ONLINE));
+    _externalView.setStateMap(segment, Map.of(A, CONSUMING));
     BaseInstanceSelector selector = initSelector(type);
-    assertReadyReplica(selector, segment, B);
+    assertReadyReplica(selector, segment, A);
     assertFalse(selector.hasPendingSegmentMetadata());
   }
 
   @Test(dataProvider = "selectorTypes")
   public void testUnresolvedModeRequiresReadinessAndCanRecoverNativeRouting(String type) {
     String segment = new LLCSegmentName("testTable", 0, 0, NOW_MS).getSegmentName();
-    _idealState.setInstanceStateMap(segment, Map.of(A, ONLINE));
+    _idealState.setInstanceStateMap(segment, Map.of(A, ONLINE, B, ONLINE));
     _externalView.setStateMap(segment, Map.of(A, CONSUMING));
     BaseInstanceSelector selector = initSelector(type);
     assertTrue(selector.hasPendingSegmentMetadata());
-    assertEquals(selector.select(new BrokerRequest(), List.of(segment), 0).getUnavailableSegments(), List.of(segment));
+    assertReadyReplica(selector, segment, A);
 
     saveMode(segment, false);
     refresh(selector);
     assertFalse(selector.hasPendingSegmentMetadata());
-    assertReadyReplica(selector, segment, A);
+    assertEquals(selector.selectOnAllInstances(List.of(segment)).getOptionalSegments(), List.of(segment));
   }
 
   private void saveMode(String segment, boolean replicateMode) {
