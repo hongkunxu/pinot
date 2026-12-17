@@ -21,9 +21,6 @@ package org.apache.pinot.server.api.resources;
 import com.fasterxml.jackson.annotation.JsonCreator;
 import com.fasterxml.jackson.annotation.JsonProperty;
 import com.google.common.annotations.VisibleForTesting;
-import com.google.common.base.Throwables;
-import com.google.common.cache.Cache;
-import com.google.common.cache.CacheBuilder;
 import com.google.common.math.LongMath;
 import com.google.common.util.concurrent.ThreadFactoryBuilder;
 import io.swagger.annotations.Api;
@@ -71,7 +68,6 @@ import org.apache.pinot.segment.local.realtime.writer.StatelessRealtimeSegmentWr
 import org.apache.pinot.segment.local.segment.index.loader.IndexLoadingConfig;
 import org.apache.pinot.server.realtime.ServerSegmentCompletionProtocolHandler;
 import org.apache.pinot.server.starter.ServerInstance;
-import org.apache.pinot.spi.stream.PermanentConsumerException;
 import org.apache.pinot.spi.utils.CommonConstants.Segment.Realtime.Status;
 import org.apache.pinot.spi.utils.builder.TableNameBuilder;
 import org.slf4j.Logger;
@@ -94,7 +90,6 @@ import static org.apache.pinot.spi.utils.CommonConstants.SWAGGER_AUTHORIZATION_K
 @Singleton
 public class ReingestionResource {
   private static final Logger LOGGER = LoggerFactory.getLogger(ReingestionResource.class);
-  private static final String REPLAY_INPUT_BLOCKED = "REPLAY_INPUT_BLOCKED";
 
   // TODO: Make them configurable
   @VisibleForTesting
@@ -107,9 +102,6 @@ public class ReingestionResource {
 
   // Tracks queued and running jobs by segment name, also preventing duplicate repairs
   private final ConcurrentHashMap<String, ReingestionJob> _runningJobs = new ConcurrentHashMap<>();
-  // The scheduler persists BLOCKED after reading this receipt. Bound the local cache so replaced tables do not leak.
-  private final Cache<String, Boolean> _blockedReplicateReplays =
-      CacheBuilder.newBuilder().maximumSize(1024).expireAfterWrite(Duration.ofHours(1)).build();
 
   @Inject
   private ServerInstance _serverInstance;
@@ -161,12 +153,10 @@ public class ReingestionResource {
       + "background.")
   @ApiResponses(value = {
       @ApiResponse(code = 200, message = "Success", response = ReingestionJob.class),
-      @ApiResponse(code = 422, message = "The frozen replay input is blocked"),
       @ApiResponse(code = 500, message = "Internal server error", response = ErrorInfo.class)
   })
   public Response reingestSegment(@PathParam("segmentName") @Encoded String encodedSegmentName,
-      @HeaderParam(FileUploadDownloadClient.CustomHeaders.REPLICATE_SEGMENT_INCARNATION)
-      @Nullable String replicateIncarnation) {
+      @HeaderParam(FileUploadDownloadClient.CustomHeaders.REPLICATE_SEGMENT_FENCE) @Nullable String replicateFence) {
     String segmentName = URIUtils.decode(encodedSegmentName);
     LOGGER.info("Re-ingesting segment: {}", segmentName);
 
@@ -193,12 +183,9 @@ public class ReingestionResource {
           Response.Status.NOT_FOUND);
     }
 
-    if (!matchesReplicateReplay(segmentZKMetadata, replicateIncarnation)) {
+    if (!matchesReplicateReplay(segmentZKMetadata, replicateFence)) {
       throw new WebApplicationException("Re-ingestion request no longer matches the segment",
           Response.Status.CONFLICT);
-    }
-    if (replicateIncarnation != null && _blockedReplicateReplays.getIfPresent(replicateIncarnation) != null) {
-      return blockedReplayResponse();
     }
 
     if (hasDownloadUrl(segmentZKMetadata)) {
@@ -210,9 +197,6 @@ public class ReingestionResource {
     // Grab start/end offsets
     String startOffsetStr = segmentZKMetadata.getStartOffset();
     String endOffsetStr = segmentZKMetadata.getEndOffset();
-    if (replicateIncarnation != null && (StringUtils.isBlank(startOffsetStr) || StringUtils.isBlank(endOffsetStr))) {
-      return blockedReplayResponse();
-    }
     if (startOffsetStr == null || endOffsetStr == null) {
       throw new WebApplicationException("Null start/end offset for segment: " + segmentName,
           Response.Status.INTERNAL_SERVER_ERROR);
@@ -231,12 +215,8 @@ public class ReingestionResource {
     try {
       _reingestionExecutor.submit(() -> {
         try {
-          doReingestSegment(realtimeTableName, segmentName, replicateIncarnation);
+          doReingestSegment(realtimeTableName, segmentName, replicateFence);
         } catch (Exception e) {
-          if (replicateIncarnation != null
-              && Throwables.getCausalChain(e).stream().anyMatch(PermanentConsumerException.class::isInstance)) {
-            _blockedReplicateReplays.put(replicateIncarnation, true);
-          }
           LOGGER.error("Error during async re-ingestion for job {} (segment={})", jobId, segmentName, e);
           _serverInstance.getServerMetrics()
               .addMeteredTableValue(realtimeTableName, ServerMeter.SEGMENT_REINGESTION_FAILURE, 1);
@@ -259,10 +239,6 @@ public class ReingestionResource {
     return reingestSegment(encodedSegmentName, null);
   }
 
-  private static Response blockedReplayResponse() {
-    return Response.status(422).entity(REPLAY_INPUT_BLOCKED).type(MediaType.TEXT_PLAIN).build();
-  }
-
   /// Stops the re-ingestion jobs when the admin API stops. Running jobs are interrupted, and fail and clean up their
   /// segment. Jobs waiting for a re-ingestion thread are dropped.
   @PreDestroy
@@ -271,7 +247,7 @@ public class ReingestionResource {
     LOGGER.info("Stopped re-ingestion executor, dropped {} jobs waiting for a re-ingestion thread", numDroppedJobs);
   }
 
-  private void doReingestSegment(String realtimeTableName, String segmentName, @Nullable String replicateIncarnation)
+  private void doReingestSegment(String realtimeTableName, String segmentName, @Nullable String replicateFence)
       throws Exception {
     // The table or segment may have been removed or repaired on another replica while this job was queued.
     RealtimeTableDataManager tableDataManager =
@@ -292,8 +268,8 @@ public class ReingestionResource {
       return;
     }
     if (segmentZKMetadata.getStatus() != Status.COMMITTING
-        || !matchesReplicateReplay(segmentZKMetadata, replicateIncarnation)) {
-      LOGGER.warn("Skipping re-ingestion of segment: {} because its status is {} (expected COMMITTING)", segmentName,
+        || !matchesReplicateReplay(segmentZKMetadata, replicateFence)) {
+      LOGGER.warn("Skipping obsolete re-ingestion of segment: {} with status {}", segmentName,
           segmentZKMetadata.getStatus());
       return;
     }
@@ -319,31 +295,29 @@ public class ReingestionResource {
 
       File segmentTarFile = writer.buildSegment();
 
-      ServerSegmentCompletionProtocolHandler protocolHandler =
-          new ServerSegmentCompletionProtocolHandler(_serverInstance.getServerMetrics(), realtimeTableName);
-      if (replicateIncarnation != null) {
+      if (replicateFence != null) {
         SegmentZKMetadata latest = tableDataManager.fetchZKMetadataNullable(segmentName);
-        if (tableDataManager.isShutDown() || latest == null || !matchesReplicateReplay(latest, replicateIncarnation)
+        if (tableDataManager.isShutDown() || latest == null || !matchesReplicateReplay(latest, replicateFence)
             || hasDownloadUrl(latest) || !Objects.equals(segmentZKMetadata.getStartOffset(), latest.getStartOffset())
             || !Objects.equals(segmentZKMetadata.getEndOffset(), latest.getEndOffset())) {
           LOGGER.info("Skipping superseded replay for segment {}", segmentName);
           return;
         }
-        protocolHandler.uploadReingestedSegment(segmentName, indexLoadingConfig.getSegmentStoreURI(), segmentTarFile,
-            replicateIncarnation);
-      } else {
-        protocolHandler.uploadReingestedSegment(segmentName, indexLoadingConfig.getSegmentStoreURI(), segmentTarFile);
       }
+      ServerSegmentCompletionProtocolHandler protocolHandler =
+          new ServerSegmentCompletionProtocolHandler(_serverInstance.getServerMetrics(), realtimeTableName);
+      protocolHandler.uploadReingestedSegment(segmentName, indexLoadingConfig.getSegmentStoreURI(), segmentTarFile,
+          replicateFence);
 
       LOGGER.info("Re-ingested segment {} uploaded successfully", segmentName);
     }
   }
 
-  private static boolean matchesReplicateReplay(SegmentZKMetadata metadata, @Nullable String replicateIncarnation) {
+  private static boolean matchesReplicateReplay(SegmentZKMetadata metadata, @Nullable String replicateFence) {
     if (!metadata.isReplicateMode()) {
-      return replicateIncarnation == null;
+      return replicateFence == null;
     }
-    return replicateIncarnation != null && replicateIncarnation.equals(metadata.getReplicateIncarnation())
+    return replicateFence != null && replicateFence.equals(metadata.getReplicateFence())
         && metadata.getStatus() == Status.COMMITTING;
   }
 

@@ -77,7 +77,7 @@ public class ReplicateReplayPublicationTest {
       SegmentZKMetadata initial = new SegmentZKMetadata(SEGMENT);
       initial.setStatus(Status.COMMITTING);
       initial.setReplicateMode(true);
-      initial.setReplicateIncarnation("active-incarnation");
+      initial.setReplicateFence("active-fence");
       initial.setStartOffset("5");
       initial.setEndOffset("20");
       ZNRecord record = initial.toZNRecord();
@@ -99,12 +99,12 @@ public class ReplicateReplayPublicationTest {
       if (anotherAttemptWins) {
         assertEquals(expectThrows(ControllerApplicationException.class,
             () -> operator.completeReingestedSegmentOperations(TABLE, artifact, logicalUri, staged.toUri().toString(),
-                "unused", metadataTar.toFile(), "active-incarnation"))
+                "unused", metadataTar.toFile(), "active-fence"))
             .getResponse().getStatus(), Response.Status.CONFLICT.getStatusCode());
         verify(manager, never()).updateZkMetadata(eq(TABLE), any(SegmentZKMetadata.class), anyInt());
       } else {
         operator.completeReingestedSegmentOperations(TABLE, artifact, logicalUri, staged.toUri().toString(), "unused",
-            metadataTar.toFile(), "active-incarnation");
+            metadataTar.toFile(), "active-fence");
         ArgumentCaptor<SegmentZKMetadata> written = ArgumentCaptor.forClass(SegmentZKMetadata.class);
         verify(manager).updateZkMetadata(eq(TABLE), written.capture(), eq(4));
         SegmentZKMetadata published = written.getValue();

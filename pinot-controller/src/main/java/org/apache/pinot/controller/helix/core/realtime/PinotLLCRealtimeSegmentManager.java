@@ -64,7 +64,6 @@ import org.apache.commons.collections4.CollectionUtils;
 import org.apache.commons.collections4.MapUtils;
 import org.apache.commons.lang3.StringUtils;
 import org.apache.hc.core5.http.io.support.ClassicRequestBuilder;
-import org.apache.hc.core5.net.URIBuilder;
 import org.apache.helix.AccessOption;
 import org.apache.helix.ClusterMessagingService;
 import org.apache.helix.HelixAdmin;
@@ -120,7 +119,6 @@ import org.apache.pinot.controller.util.SegmentArtifactUtils;
 import org.apache.pinot.controller.validation.RealtimeSegmentValidationManager;
 import org.apache.pinot.core.data.manager.realtime.SegmentCompletionUtils;
 import org.apache.pinot.core.util.PeerServerSegmentFinder;
-import org.apache.pinot.segment.local.realtime.ReplicateIngestionProfile;
 import org.apache.pinot.segment.local.utils.TableConfigUtils;
 import org.apache.pinot.segment.spi.index.metadata.SegmentMetadataImpl;
 import org.apache.pinot.segment.spi.partition.metadata.ColumnPartitionMetadata;
@@ -140,7 +138,6 @@ import org.apache.pinot.spi.filesystem.PinotFSFactory;
 import org.apache.pinot.spi.stream.OffsetCriteria;
 import org.apache.pinot.spi.stream.PartitionGroupConsumptionStatus;
 import org.apache.pinot.spi.stream.PartitionGroupMetadata;
-import org.apache.pinot.spi.stream.PermanentConsumerException;
 import org.apache.pinot.spi.stream.StreamConfig;
 import org.apache.pinot.spi.stream.StreamConfigProperties;
 import org.apache.pinot.spi.stream.StreamConsumerFactory;
@@ -149,7 +146,6 @@ import org.apache.pinot.spi.stream.StreamMetadata;
 import org.apache.pinot.spi.stream.StreamMetadataProvider;
 import org.apache.pinot.spi.stream.StreamPartitionMsgOffset;
 import org.apache.pinot.spi.stream.StreamPartitionMsgOffsetFactory;
-import org.apache.pinot.spi.stream.StreamReplayPartitionMetadata;
 import org.apache.pinot.spi.utils.CommonConstants;
 import org.apache.pinot.spi.utils.CommonConstants.Helix.StateModel.SegmentStateModel;
 import org.apache.pinot.spi.utils.CommonConstants.Segment.Realtime;
@@ -188,7 +184,6 @@ public class PinotLLCRealtimeSegmentManager implements PinotClusterConfigChangeL
   public static final String IS_TABLE_PAUSED = "isTablePaused";
   public static final String PAUSE_STATE = "pauseState";
   private static final String REPLICATE_PENDING_SEGMENTS = "replicatePendingSegments";
-  private static final String REPLICATE_BLOCKED_PREFIX = "replicateBlocked.";
   private static final long MISSING_OWNER_GRACE_MS = 20_000;
   private static final int REPLICATE_WORK_LIMIT = 8;
 
@@ -892,7 +887,6 @@ public class PinotLLCRealtimeSegmentManager implements PinotClusterConfigChangeL
               offsets.create(current.getStartOffset())) >= 0,
           "End offset precedes the start offset for segment %s", segment);
       current.setReplicateSealedOwner(owner);
-      idealState.getRecord().getSimpleFields().remove(REPLICATE_BLOCKED_PREFIX + segment);
       Set<String> pending = getReplicatePendingSegments(idealState);
       pending.add(segment);
       setReplicatePendingSegments(idealState, pending);
@@ -910,12 +904,9 @@ public class PinotLLCRealtimeSegmentManager implements PinotClusterConfigChangeL
           long now = getCurrentTimeMs();
           LLCSegmentName next = new LLCSegmentName(name.getTableName(), name.getPartitionGroupId(),
               name.getSequenceNumber() + 1, now);
-          successor = buildNewSegmentZKMetadata(tableConfig, stream, next, now, descriptor, current,
+          String startOffset = computeStartOffset(descriptor.getNextOffset(), stream, name.getPartitionGroupId());
+          successor = buildNewSegmentZKMetadata(tableConfig, stream, next, now, startOffset, descriptor, current,
               instancePartitions, partitionIds.size(), getNumReplicas(tableConfig, instancePartitions));
-          if (successor.isReplicateMode()) {
-            Preconditions.checkState(Objects.equals(current.getReplicateSourceIdentity(),
-                successor.getReplicateSourceIdentity()), "Kafka source changed while rolling segment %s", segment);
-          }
         }
       }
       SegmentZKMetadata newSegment = paused ? null : successor;
@@ -932,6 +923,10 @@ public class PinotLLCRealtimeSegmentManager implements PinotClusterConfigChangeL
         if (!isReplicateRolloverApplied(stored, descriptor, freeze)) {
           throw e;
         }
+      }
+      if (newSegment != null) {
+        reportOffsetAutoReset(stream, name.getPartitionGroupId(), descriptor.getNextOffset(),
+            newSegment.getStartOffset());
       }
       if (!freeze) {
         _helixResourceManager.sendSegmentRefreshMessage(table, segment, false, true);
@@ -1014,25 +1009,6 @@ public class PinotLLCRealtimeSegmentManager implements PinotClusterConfigChangeL
     SegmentZKMetadataUtils.updateCommittingSegmentZKMetadata(table, metadata, artifact, uri,
         descriptor.getSegmentSizeBytes(), descriptor.getNextOffset());
     metadata.setReplicateFanoutPending(true);
-  }
-
-  private StreamReplayPartitionMetadata fetchReplicateReplayMetadata(StreamConfig stream, int partition) {
-    StreamConsumerFactory factory = StreamConsumerFactoryProvider.create(stream);
-    try (StreamMetadataProvider provider = factory.createReplayPartitionMetadataProvider("replicate-mode", partition)) {
-      return provider.fetchReplayPartitionMetadata(partition, 5_000);
-    } catch (PermanentConsumerException e) {
-      throw e;
-    } catch (Exception e) {
-      throw new IllegalStateException("Cannot verify the Kafka source for partition " + partition, e);
-    }
-  }
-
-  private void verifyReplicateRange(SegmentZKMetadata metadata, StreamConfig stream, @Nullable String endOffset) {
-    int partition = new LLCSegmentName(metadata.getSegmentName()).getPartitionGroupId();
-    StreamPartitionMsgOffsetFactory offsets =
-        StreamConsumerFactoryProvider.create(stream).createStreamMsgOffsetFactory();
-    fetchReplicateReplayMetadata(stream, partition).validate(metadata.getReplicateSourceIdentity(),
-        offsets.create(metadata.getStartOffset()), endOffset == null ? null : offsets.create(endOffset));
   }
 
   @VisibleForTesting
@@ -1220,8 +1196,10 @@ public class PinotLLCRealtimeSegmentManager implements PinotClusterConfigChangeL
 
       StreamConfig streamConfig =
           IngestionConfigUtils.getStreamConfigFromPinotPartitionId(streamConfigs, committingSegmentPartitionGroupId);
+      String startOffset = computeAndReportStartOffset(streamConfig, committingSegmentPartitionGroupId,
+          committingSegmentDescriptor.getNextOffset());
       SegmentZKMetadata newSegmentZKMetadata =
-          buildNewSegmentZKMetadata(tableConfig, streamConfig, newLLCSegment, newSegmentCreationTimeMs,
+          buildNewSegmentZKMetadata(tableConfig, streamConfig, newLLCSegment, newSegmentCreationTimeMs, startOffset,
               committingSegmentDescriptor, committingSegmentZKMetadata, instancePartitions, partitionIds.size(),
               numReplicas);
       if (createIfAbsent) {
@@ -1487,39 +1465,21 @@ public class PinotLLCRealtimeSegmentManager implements PinotClusterConfigChangeL
       LLCSegmentName newLLCSegmentName, long creationTimeMs, CommittingSegmentDescriptor committingSegmentDescriptor,
       @Nullable SegmentZKMetadata committingSegmentZKMetadata, InstancePartitions instancePartitions, int numPartitions,
       int numReplicas) {
+    String startOffset = computeAndReportStartOffset(streamConfig, newLLCSegmentName.getPartitionGroupId(),
+        committingSegmentDescriptor.getNextOffset());
     SegmentZKMetadata newSegmentZKMetadata =
-        buildNewSegmentZKMetadata(tableConfig, streamConfig, newLLCSegmentName, creationTimeMs,
+        buildNewSegmentZKMetadata(tableConfig, streamConfig, newLLCSegmentName, creationTimeMs, startOffset,
             committingSegmentDescriptor, committingSegmentZKMetadata, instancePartitions, numPartitions, numReplicas);
     persistSegmentZKMetadata(tableConfig.getTableName(), newSegmentZKMetadata, -1);
   }
 
   /// Builds segment ZK metadata for the new CONSUMING segment.
   private SegmentZKMetadata buildNewSegmentZKMetadata(TableConfig tableConfig, StreamConfig streamConfig,
-      LLCSegmentName newLLCSegmentName, long creationTimeMs, CommittingSegmentDescriptor committingSegmentDescriptor,
+      LLCSegmentName newLLCSegmentName, long creationTimeMs, String startOffset,
+      CommittingSegmentDescriptor committingSegmentDescriptor,
       @Nullable SegmentZKMetadata committingSegmentZKMetadata, InstancePartitions instancePartitions, int numPartitions,
       int numReplicas) {
-    String realtimeTableName = tableConfig.getTableName();
     String segmentName = newLLCSegmentName.getSegmentName();
-
-    // Handle offset auto reset
-    String nextOffset = committingSegmentDescriptor.getNextOffset();
-    boolean replicate = IngestionConfigUtils.isReplicateModeEnabled(tableConfig);
-    boolean strictOffsets =
-        replicate || (committingSegmentZKMetadata != null && committingSegmentZKMetadata.isReplicateMode());
-    String startOffset = strictOffsets ? nextOffset
-        : computeStartOffset(nextOffset, streamConfig, newLLCSegmentName.getPartitionGroupId());
-    if (!startOffset.equals(nextOffset)) {
-      _controllerMetrics.addMeteredTableValue(realtimeTableName, ControllerMeter.OFFSET_AUTO_RESET_SKIPPED_OFFSETS,
-          Long.parseLong(startOffset) - Long.parseLong(nextOffset));
-      Map<String, String> taskProperties = new HashMap<>();
-      taskProperties.put(Constants.RESET_OFFSET_FROM, nextOffset);
-      taskProperties.put(Constants.RESET_OFFSET_TO, startOffset);
-      taskProperties.put(Constants.RESET_OFFSET_TOPIC_NAME, streamConfig.getTopicName());
-      taskProperties.put(Constants.RESET_OFFSET_TOPIC_PARTITION,
-          Integer.toString(newLLCSegmentName.getPartitionGroupId()));
-      _helixResourceManager.invokeControllerPeriodicTask(streamConfig.getTableNameWithType(),
-          Constants.REALTIME_OFFSET_AUTO_RESET_MANAGER, taskProperties);
-    }
 
     LOGGER.info(
         "Creating segment ZK metadata for new CONSUMING segment: {} with start offset: {} and creation time: {}",
@@ -1531,19 +1491,9 @@ public class PinotLLCRealtimeSegmentManager implements PinotClusterConfigChangeL
     // Leave maxOffset as null.
     newSegmentZKMetadata.setNumReplicas(numReplicas);
     newSegmentZKMetadata.setStatus(Status.IN_PROGRESS);
-    if (replicate) {
+    if (IngestionConfigUtils.isReplicateModeEnabled(tableConfig)) {
       newSegmentZKMetadata.setReplicateMode(true);
-      newSegmentZKMetadata.setReplicateIncarnation(UUID.randomUUID().toString());
-      newSegmentZKMetadata.setReplicateOwnerGeneration(1);
-      newSegmentZKMetadata.setReplicatePauseless(PauselessConsumptionUtils.isPauselessEnabled(tableConfig));
-      int partition = newLLCSegmentName.getPartitionGroupId();
-      StreamReplayPartitionMetadata replay = fetchReplicateReplayMetadata(streamConfig, partition);
-      StreamPartitionMsgOffsetFactory offsets =
-          StreamConsumerFactoryProvider.create(streamConfig).createStreamMsgOffsetFactory();
-      replay.validate(replay.getSourceIdentity(), offsets.create(startOffset), null);
-      newSegmentZKMetadata.setReplicateSourceIdentity(replay.getSourceIdentity());
-      newSegmentZKMetadata.setReplicateIngestionProfile(ReplicateIngestionProfile.fingerprint(tableConfig,
-          Objects.requireNonNull(_helixResourceManager.getTableSchema(realtimeTableName))));
+      newSegmentZKMetadata.setReplicateFence(UUID.randomUUID().toString());
     }
 
     // Add the partition metadata if available
@@ -1583,6 +1533,26 @@ public class PinotLLCRealtimeSegmentManager implements PinotClusterConfigChangeL
     _controllerMetrics.setOrUpdateTableGauge(realtimeTableName, ControllerGauge.NUM_ROWS_THRESHOLD, flushThreshold);
     _controllerMetrics.setOrUpdateTableGauge(realtimeTableName, topicName,
         ControllerGauge.NUM_ROWS_THRESHOLD_WITH_TOPIC, flushThreshold);
+  }
+
+  private String computeAndReportStartOffset(StreamConfig streamConfig, int partitionId, String nextOffset) {
+    String startOffset = computeStartOffset(nextOffset, streamConfig, partitionId);
+    reportOffsetAutoReset(streamConfig, partitionId, nextOffset, startOffset);
+    return startOffset;
+  }
+
+  private void reportOffsetAutoReset(StreamConfig streamConfig, int partitionId, String nextOffset,
+      String startOffset) {
+    if (!startOffset.equals(nextOffset)) {
+      String table = streamConfig.getTableNameWithType();
+      _controllerMetrics.addMeteredTableValue(table, ControllerMeter.OFFSET_AUTO_RESET_SKIPPED_OFFSETS,
+          Long.parseLong(startOffset) - Long.parseLong(nextOffset));
+      Map<String, String> taskProperties = Map.of(Constants.RESET_OFFSET_FROM, nextOffset,
+          Constants.RESET_OFFSET_TO, startOffset, Constants.RESET_OFFSET_TOPIC_NAME, streamConfig.getTopicName(),
+          Constants.RESET_OFFSET_TOPIC_PARTITION, Integer.toString(partitionId));
+      _helixResourceManager.invokeControllerPeriodicTask(table, Constants.REALTIME_OFFSET_AUTO_RESET_MANAGER,
+          taskProperties);
+    }
   }
 
   private String computeStartOffset(String nextOffset, StreamConfig streamConfig, int partitionId) {
@@ -3898,7 +3868,7 @@ public class PinotLLCRealtimeSegmentManager implements PinotClusterConfigChangeL
         continue;
       }
       try {
-        if (reconcileReplicateSegment(tableConfig, assignment, partitions, snapshot, externalView, live, eligible,
+        if (reconcileReplicateSegment(table, assignment, partitions, snapshot, externalView, live, eligible,
             segment) && ++actions >= REPLICATE_WORK_LIMIT) {
           return;
         }
@@ -3918,7 +3888,7 @@ public class PinotLLCRealtimeSegmentManager implements PinotClusterConfigChangeL
     return work;
   }
 
-  /// Backfills tables created before candidate persistence without moving an owner or changing its generation.
+  /// Backfills tables created before candidate persistence without changing ownership.
   private IdealState initializeReplicateCandidates(String table, IdealState snapshot, SegmentAssignment assignment,
       Map<InstancePartitionsType, InstancePartitions> partitions, boolean replicateConfigured) {
     boolean missing = !snapshot.getRecord().getBooleanField(Realtime.REPLICATE_MODE_ROUTING, false)
@@ -3974,10 +3944,9 @@ public class PinotLLCRealtimeSegmentManager implements PinotClusterConfigChangeL
     return candidates;
   }
 
-  private boolean reconcileReplicateSegment(TableConfig tableConfig, SegmentAssignment assignment,
+  private boolean reconcileReplicateSegment(String table, SegmentAssignment assignment,
       Map<InstancePartitionsType, InstancePartitions> partitions, IdealState snapshot, @Nullable ExternalView ev,
       Set<String> live, Set<String> eligible, String segment) {
-    String table = tableConfig.getTableName();
     Map<String, String> states = snapshot.getInstanceStateMap(segment);
     SegmentZKMetadata metadata = _helixResourceManager.getSegmentZKMetadata(table, segment);
     if (metadata == null || states == null) {
@@ -3993,12 +3962,9 @@ public class PinotLLCRealtimeSegmentManager implements PinotClusterConfigChangeL
       return metadata.isReplicateFanoutPending()
           && reconcileReplicateFanout(table, metadata, assignment, partitions, external, eligible);
     }
-    if (snapshot.getRecord().getSimpleField(REPLICATE_BLOCKED_PREFIX + segment) != null) {
-      return false;
-    }
     if (metadata.getStatus() == Status.COMMITTING) {
       if (isExceededMaxSegmentCompletionTime(table, segment, getCurrentTimeMs())) {
-        return recoverFrozenReplicateSegment(tableConfig, metadata, snapshot, assignment, partitions, eligible, ev);
+        return recoverFrozenReplicateSegment(table, metadata, snapshot, eligible, ev);
       }
       return false;
     }
@@ -4009,10 +3975,6 @@ public class PinotLLCRealtimeSegmentManager implements PinotClusterConfigChangeL
     String owner = states.keySet().iterator().next();
     boolean stopped = SegmentStateModel.OFFLINE.equals(states.get(owner))
         || SegmentStateModel.ERROR.equals(external.get(owner)) || (live.contains(owner) && !eligible.contains(owner));
-    if (getReplicatePendingSegments(snapshot).contains(segment) && eligible.contains(owner)
-        && SegmentStateModel.CONSUMING.equals(states.get(owner))) {
-      return ensureReplicateConsumer(table, metadata, owner);
-    }
     if (live.contains(owner)) {
       _replicateOwnerUnavailableSince.invalidate(segment);
     }
@@ -4026,12 +3988,12 @@ public class PinotLLCRealtimeSegmentManager implements PinotClusterConfigChangeL
         return false;
       }
     }
-    return handoffReplicateSegment(tableConfig, metadata, owner, assignment, partitions, eligible);
+    return handoffReplicateSegment(table, metadata, owner, assignment, partitions, eligible, external);
   }
 
-  private boolean handoffReplicateSegment(TableConfig tableConfig, SegmentZKMetadata observed, String owner,
-      SegmentAssignment assignment, Map<InstancePartitionsType, InstancePartitions> partitions, Set<String> eligible) {
-    String table = tableConfig.getTableName();
+  private boolean handoffReplicateSegment(String table, SegmentZKMetadata observed, String owner,
+      SegmentAssignment assignment, Map<InstancePartitionsType, InstancePartitions> partitions, Set<String> eligible,
+      Map<String, String> external) {
     String segment = observed.getSegmentName();
     Stat metadataStat = new Stat();
     SegmentZKMetadata metadata = getSegmentZKMetadata(table, segment, metadataStat);
@@ -4047,7 +4009,10 @@ public class PinotLLCRealtimeSegmentManager implements PinotClusterConfigChangeL
       return false;
     }
     List<String> candidates = getOrCreateReplicateCandidates(idealState, segment, assignment, partitions).stream()
-        .filter(eligible::contains).filter(instance -> !instance.equals(owner)).toList();
+        .filter(eligible::contains).filter(instance -> !instance.equals(owner))
+        // Let Helix finish removing the previous assignment before reusing a Server still in CONSUMING or ERROR.
+        .filter(instance -> !SegmentStateModel.CONSUMING.equals(external.get(instance))
+            && !SegmentStateModel.ERROR.equals(external.get(instance))).toList();
     if (candidates.isEmpty()) {
       return false;
     }
@@ -4055,82 +4020,15 @@ public class PinotLLCRealtimeSegmentManager implements PinotClusterConfigChangeL
         new LLCSegmentName(segment).getPartitionGroupId(), candidates,
         ReplicateModePartitionAssignment.getCurrentOwners(idealState),
         ReplicateModeAssignmentUtils.getReplicasByPartition(idealState), eligible, REPLICATE_WORK_LIMIT);
-    if (!verifyReplicateRecovery(tableConfig, metadata, null)) {
-      return false;
-    }
-    metadata.setReplicateOwnerGeneration(metadata.getReplicateOwnerGeneration() + 1);
+    metadata.setReplicateFence(UUID.randomUUID().toString());
     idealState.setInstanceStateMap(segment, Map.of(replacement, SegmentStateModel.CONSUMING));
-    Set<String> pending = getReplicatePendingSegments(idealState);
-    pending.add(segment);
-    setReplicatePendingSegments(idealState, pending);
     boolean changed = _helixResourceManager.updateRealtimeSegmentAndIdealState(table, metadata,
         metadataStat.getVersion(), idealState, idealStateStat.getVersion(), null);
     if (changed) {
       _replicateOwnerUnavailableSince.invalidate(segment);
-      LOGGER.info("Handed off replicate-mode segment {} from {} to {} at generation {}", segment, owner, replacement,
-          metadata.getReplicateOwnerGeneration());
+      LOGGER.info("Handed off replicate-mode segment {} from {} to {}", segment, owner, replacement);
     }
     return changed;
-  }
-
-  /// Installation is retried after Controller restarts and is acknowledged for this exact segment generation.
-  /// Returns whether work was attempted, including failed RPCs, to bound each reconciliation pass.
-  private boolean ensureReplicateConsumer(String table, SegmentZKMetadata observed, String owner) {
-    try {
-      String endpoint = _helixResourceManager.getDataInstanceAdminEndpoints(Set.of(owner)).get(owner);
-      if (endpoint == null) {
-        return false;
-      }
-      if (!Objects.equals(observed.getReplicateFence(),
-          installReplicateConsumer(endpoint, table, observed.getSegmentName(), observed.getReplicateFence()))) {
-        return true;
-      }
-      Stat metadataStat = new Stat();
-      SegmentZKMetadata metadata = getSegmentZKMetadata(table, observed.getSegmentName(), metadataStat);
-      if (metadata.getStatus() != Status.IN_PROGRESS
-          || !Objects.equals(metadata.getReplicateFence(), observed.getReplicateFence())) {
-        return true;
-      }
-      Stat idealStateStat = new Stat();
-      IdealState idealState = _helixResourceManager.readRealtimeIdealState(table, idealStateStat);
-      if (!isConsumingOwner(idealState, metadata.getSegmentName(), owner)) {
-        return true;
-      }
-      ExternalView externalView = _helixResourceManager.getTableExternalView(table);
-      Map<String, String> external = externalView != null ? externalView.getStateMap(metadata.getSegmentName()) : null;
-      if (external != null && SegmentStateModel.ERROR.equals(external.get(owner))) {
-        // Installation repairs the local manager; reset the native ERROR state before retiring the installation.
-        _helixAdmin.resetPartition(_clusterName, owner, table, List.of(metadata.getSegmentName()));
-        return true;
-      }
-      Set<String> pending = getReplicatePendingSegments(idealState);
-      if (!pending.remove(metadata.getSegmentName())) {
-        return true;
-      }
-      setReplicatePendingSegments(idealState, pending);
-      _helixResourceManager.updateRealtimeIdealStateIfSegmentUnchanged(table, metadata, metadataStat.getVersion(),
-          idealState, idealStateStat.getVersion());
-      return true;
-    } catch (Exception e) {
-      LOGGER.warn("Unable to install replicate-mode consumer {} on {}", observed.getSegmentName(), owner, e);
-      return true;
-    }
-  }
-
-  @VisibleForTesting
-  String installReplicateConsumer(String endpoint, String table, String segment, String fence)
-      throws IOException, URISyntaxException, HttpErrorStatusException {
-    URI uri = new URIBuilder(endpoint.contains("://") ? endpoint : "http://" + endpoint)
-        .appendPathSegments("tables", table, "segments", segment, "ensureReplicateConsumer")
-        .addParameter("expectedFence", fence).build();
-    ClassicRequestBuilder request = ClassicRequestBuilder.post(uri);
-    AuthProviderUtils.toRequestHeaders(_helixResourceManager.getServerAdminAuthProvider()).forEach(request::addHeader);
-    int timeoutMs = 5_000;
-    HttpClientConfig config = HttpClientConfig.newBuilder(new PinotConfiguration()).withConnectionTimeoutMs(timeoutMs)
-        .build();
-    try (HttpClient client = new HttpClient(config, null)) {
-      return HttpClient.wrapAndThrowHttpException(client.sendRequest(request.build(), timeoutMs)).getResponse();
-    }
   }
 
   private boolean reconcileReplicateFanout(String table, SegmentZKMetadata observed, SegmentAssignment assignment,
@@ -4139,7 +4037,7 @@ public class PinotLLCRealtimeSegmentManager implements PinotClusterConfigChangeL
     Stat metadataStat = new Stat();
     SegmentZKMetadata metadata = getSegmentZKMetadata(table, segment, metadataStat);
     if (metadata.getStatus() != Status.DONE || !metadata.isReplicateFanoutPending()
-        || !Objects.equals(metadata.getReplicateIncarnation(), observed.getReplicateIncarnation())) {
+        || !Objects.equals(metadata.getReplicateFence(), observed.getReplicateFence())) {
       return false;
     }
     Stat idealStateStat = new Stat();
@@ -4186,23 +4084,17 @@ public class PinotLLCRealtimeSegmentManager implements PinotClusterConfigChangeL
       Set<String> pending = getReplicatePendingSegments(idealState);
       pending.remove(segment);
       setReplicatePendingSegments(idealState, pending);
-      idealState.getRecord().getSimpleFields().remove(REPLICATE_BLOCKED_PREFIX + segment);
     }
     return _helixResourceManager.updateRealtimeSegmentAndIdealState(table, metadata, metadataStat.getVersion(),
         idealState, idealStateStat.getVersion(), null);
   }
 
-  private boolean recoverFrozenReplicateSegment(TableConfig tableConfig, SegmentZKMetadata metadata,
-      IdealState snapshot, SegmentAssignment assignment, Map<InstancePartitionsType, InstancePartitions> partitions,
+  private boolean recoverFrozenReplicateSegment(String table, SegmentZKMetadata metadata, IdealState snapshot,
       Set<String> eligible, @Nullable ExternalView externalView) {
     String segment = metadata.getSegmentName();
     long now = getCurrentTimeMs();
     Long retryAt = _replicateReplayRetryAt.getIfPresent(segment);
     if (retryAt != null && retryAt > now) {
-      return false;
-    }
-    String table = tableConfig.getTableName();
-    if (!verifyReplicateRecovery(tableConfig, metadata, metadata.getEndOffset())) {
       return false;
     }
     Set<String> initialized = new HashSet<>();
@@ -4227,54 +4119,25 @@ public class PinotLLCRealtimeSegmentManager implements PinotClusterConfigChangeL
         return false;
       }
       triggerReplicateReingestion(endpoint, metadata);
-    } catch (HttpErrorStatusException e) {
-      if (e.getStatusCode() == 422) {
-        blockReplicateRecovery(table, metadata, "REPLAY_INPUT_INVALID");
-      }
-      LOGGER.info("Replay worker {} returned status {} for {}", worker, e.getStatusCode(), segment);
     } catch (Exception e) {
       LOGGER.warn("Replay submission to {} failed for {}", worker, segment, e);
     }
     return true;
   }
 
-  private boolean verifyReplicateRecovery(TableConfig tableConfig, SegmentZKMetadata metadata,
-      @Nullable String endOffset) {
-    try {
-      ReplicateIngestionProfile.verify(metadata.getReplicateIngestionProfile(), tableConfig,
-          Objects.requireNonNull(_helixResourceManager.getTableSchema(tableConfig.getTableName())));
-      verifyReplicateRange(metadata, IngestionConfigUtils.getFirstStreamConfig(tableConfig), endOffset);
-      return true;
-    } catch (PermanentConsumerException e) {
-      blockReplicateRecovery(tableConfig.getTableName(), metadata, "REPLAY_INPUT_INVALID");
-      return false;
-    }
-  }
-
   private void stageReplicateReplayHost(String table, String segment, String worker) {
     HelixHelper.updateIdealState(_helixManager, table, idealState -> {
       if (idealState != null && idealState.isEnabled() && !isTablePaused(idealState)
-          && !isTopicPaused(idealState, segment) && idealState.getInstanceStateMap(segment) != null) {
-        idealState.getInstanceStateMap(segment).putIfAbsent(worker, SegmentStateModel.ONLINE);
+          && !isTopicPaused(idealState, segment)) {
+        Map<String, String> current = idealState.getInstanceStateMap(segment);
+        if (current != null && !current.containsKey(worker)) {
+          Map<String, String> staged = new HashMap<>(current);
+          staged.put(worker, SegmentStateModel.ONLINE);
+          idealState.setInstanceStateMap(segment, staged);
+        }
       }
       return idealState;
     }, DEFAULT_RETRY_POLICY, true);
-  }
-
-  private void blockReplicateRecovery(String table, SegmentZKMetadata observed, String reason) {
-    Stat metadataStat = new Stat();
-    SegmentZKMetadata metadata = getSegmentZKMetadata(table, observed.getSegmentName(), metadataStat);
-    if (metadata.getStatus() == Status.DONE || metadata.getStatus() != observed.getStatus()
-        || !Objects.equals(metadata.getReplicateFence(), observed.getReplicateFence())) {
-      return;
-    }
-    Stat idealStateStat = new Stat();
-    IdealState idealState = _helixResourceManager.readRealtimeIdealState(table, idealStateStat);
-    idealState.getRecord().setSimpleField(REPLICATE_BLOCKED_PREFIX + metadata.getSegmentName(), reason);
-    if (_helixResourceManager.updateRealtimeIdealStateIfSegmentUnchanged(table, metadata, metadataStat.getVersion(),
-        idealState, idealStateStat.getVersion())) {
-      LOGGER.error("Replicate-mode recovery blocked for {} with reason {}", metadata.getSegmentName(), reason);
-    }
   }
 
   private void removeReplicateWorkForMissingSegment(String table, String segment) {
@@ -4284,19 +4147,20 @@ public class PinotLLCRealtimeSegmentManager implements PinotClusterConfigChangeL
         if (pending.remove(segment)) {
           setReplicatePendingSegments(idealState, pending);
         }
-        idealState.getRecord().getSimpleFields().remove(REPLICATE_BLOCKED_PREFIX + segment);
       }
       return idealState;
     }, DEFAULT_RETRY_POLICY, true);
   }
 
-  private void triggerReplicateReingestion(String endpoint, SegmentZKMetadata metadata)
+  @VisibleForTesting
+  void triggerReplicateReingestion(String endpoint, SegmentZKMetadata metadata)
       throws IOException, URISyntaxException, HttpErrorStatusException {
     URI uri = reingestionUri(endpoint, metadata.getSegmentName());
     ClassicRequestBuilder request = ClassicRequestBuilder.post(uri)
-        .addHeader(FileUploadDownloadClient.CustomHeaders.REPLICATE_SEGMENT_INCARNATION,
-            Objects.requireNonNull(metadata.getReplicateIncarnation()));
+        .addHeader(FileUploadDownloadClient.CustomHeaders.REPLICATE_SEGMENT_FENCE,
+            Objects.requireNonNull(metadata.getReplicateFence()));
     AuthProviderUtils.toRequestHeaders(_helixResourceManager.getServerAdminAuthProvider()).forEach(request::addHeader);
+    // Bound this request because it runs within the periodic reconciliation pass.
     int timeoutMs = 5_000;
     HttpClientConfig config = HttpClientConfig.newBuilder(new PinotConfiguration()).withConnectionTimeoutMs(timeoutMs)
         .build();

@@ -116,7 +116,7 @@ public class BaseSegmentCompletionFSM implements SegmentCompletionFSM {
   private final CommitSequencePolicy _sequencePolicy;
   private final CommitParticipationPolicy _participationPolicy;
   private final String _replicateFence;
-  private final boolean _replicatePauseless;
+  private final boolean _resumeReplicateCommit;
   private final Map<String, StreamPartitionMsgOffset> _reportedOffsets;
 
   BaseSegmentCompletionFSM(PinotLLCRealtimeSegmentManager segmentManager,
@@ -126,7 +126,7 @@ public class BaseSegmentCompletionFSM implements SegmentCompletionFSM {
     _sequencePolicy = sequencePolicy;
     _participationPolicy = participationPolicy;
     _replicateFence = segmentMetadata.getReplicateFence();
-    _replicatePauseless = segmentMetadata.isReplicatePauseless();
+    _resumeReplicateCommit = _replicateFence != null && sequencePolicy instanceof PauselessCommitSequencePolicy;
     _segmentName = segmentName;
     _rawTableName = _segmentName.getTableName();
     _realtimeTableName = TableNameBuilder.REALTIME.tableNameWithType(_rawTableName);
@@ -168,8 +168,7 @@ public class BaseSegmentCompletionFSM implements SegmentCompletionFSM {
       Preconditions.checkState(endOffset != null, "Failed to find end offset for segment: %s", segmentName);
       _winningOffset = _streamPartitionMsgOffsetFactory.create(endOffset);
       _winner = "UNKNOWN";
-    } else if (_replicateFence != null && _replicatePauseless
-        && segmentMetadata.getStatus() == Status.COMMITTING) {
+    } else if (_resumeReplicateCommit && segmentMetadata.getStatus() == Status.COMMITTING) {
       _state = State.COMMITTER_UPLOADING;
       _winner = segmentMetadata.getReplicateSealedOwner();
       _winningOffset = _streamPartitionMsgOffsetFactory.create(segmentMetadata.getEndOffset());
@@ -253,7 +252,7 @@ public class BaseSegmentCompletionFSM implements SegmentCompletionFSM {
           return committerNotifiedConsumed(instanceId, offset, now);
 
         case COMMITTER_UPLOADING, COMMITTING:
-          if (_replicateFence != null && _replicatePauseless && _state == State.COMMITTER_UPLOADING
+          if (_resumeReplicateCommit && _state == State.COMMITTER_UPLOADING
               && instanceId.equals(_winner) && offset.compareTo(_winningOffset) == 0) {
             SegmentCompletionProtocol.Response expired = abortIfTooLateAndReturnHold(now, instanceId, offset);
             return expired != null ? expired : commit(instanceId, offset);
@@ -289,7 +288,7 @@ public class BaseSegmentCompletionFSM implements SegmentCompletionFSM {
       if (!_participationPolicy.allowsCommitStart(instanceId, _winner)) {
         return SegmentCompletionProtocol.RESP_FAILED;
       }
-      if (_replicateFence != null && _replicatePauseless && _state == State.COMMITTER_UPLOADING
+      if (_resumeReplicateCommit && _state == State.COMMITTER_UPLOADING
           && instanceId.equals(_winner) && offset.compareTo(_winningOffset) == 0) {
         SegmentCompletionProtocol.Response expired = abortIfTooLateAndReturnHold(now, instanceId, offset);
         return expired != null ? expired : SegmentCompletionProtocol.RESP_COMMIT_CONTINUE;

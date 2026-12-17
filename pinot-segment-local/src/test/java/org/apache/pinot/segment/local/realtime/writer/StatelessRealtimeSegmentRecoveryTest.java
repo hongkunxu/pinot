@@ -33,7 +33,6 @@ import org.apache.pinot.common.utils.LLCSegmentName;
 import org.apache.pinot.common.utils.TarCompressionUtils;
 import org.apache.pinot.segment.local.indexsegment.mutable.MutableSegmentImpl;
 import org.apache.pinot.segment.local.io.writer.impl.DirectMemoryManager;
-import org.apache.pinot.segment.local.realtime.ReplicateIngestionProfile;
 import org.apache.pinot.segment.local.realtime.converter.RealtimeSegmentConverter;
 import org.apache.pinot.segment.local.realtime.impl.RealtimeSegmentConfig;
 import org.apache.pinot.segment.local.realtime.impl.RealtimeSegmentStatsHistory;
@@ -64,7 +63,6 @@ import org.apache.pinot.spi.stream.StreamMessage;
 import org.apache.pinot.spi.stream.StreamMessageDecoder;
 import org.apache.pinot.spi.stream.StreamMessageMetadata;
 import org.apache.pinot.spi.stream.StreamMetadataProvider;
-import org.apache.pinot.spi.stream.StreamReplayPartitionMetadata;
 import org.apache.pinot.spi.utils.CommonConstants.Segment.Realtime.Status;
 import org.apache.pinot.spi.utils.IngestionConfigUtils;
 import org.apache.pinot.spi.utils.builder.TableConfigBuilder;
@@ -78,7 +76,6 @@ import static org.mockito.ArgumentMatchers.anyInt;
 import static org.mockito.ArgumentMatchers.anyLong;
 import static org.mockito.ArgumentMatchers.anyString;
 import static org.mockito.ArgumentMatchers.eq;
-import static org.mockito.ArgumentMatchers.isNull;
 import static org.mockito.Mockito.mock;
 import static org.mockito.Mockito.mockStatic;
 import static org.mockito.Mockito.verify;
@@ -545,19 +542,9 @@ public class StatelessRealtimeSegmentRecoveryTest {
       return new StatelessRealtimeSegmentWriter(_metadata, new IndexLoadingConfig(_tableConfig, _schema), null);
     }
 
-    void enableReplicateMode()
-        throws Exception {
+    void enableReplicateMode() {
       _tableConfig.getIngestionConfig().getStreamIngestionConfig().setReplicateMode(true);
       _metadata.setReplicateMode(true);
-      _metadata.setReplicateSourceIdentity("source-incarnation");
-      _metadata.setReplicateIngestionProfile(ReplicateIngestionProfile.fingerprint(_tableConfig, _schema));
-      when(_factory.createReplayPartitionMetadataProvider(anyString(), anyInt())).thenReturn(_provider);
-      when(_provider.fetchReplayPartitionMetadata(anyInt(), anyLong())).thenReturn(
-          new StreamReplayPartitionMetadata("source-incarnation", new LongMsgOffset(0), new LongMsgOffset(100)));
-      when(_factory.createReplayPartitionGroupConsumer(anyString(), any(), isNull())).thenAnswer(invocation -> {
-        _status.set(invocation.getArgument(1));
-        return _consumer;
-      });
     }
   }
 

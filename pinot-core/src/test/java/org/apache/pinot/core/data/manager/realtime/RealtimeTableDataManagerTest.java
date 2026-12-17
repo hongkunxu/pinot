@@ -138,40 +138,17 @@ public class RealtimeTableDataManagerTest {
   }
 
   @Test
-  public void testEnsureReplicateConsumerIsIdempotentForTheInstalledGeneration()
+  public void testNativeConsumingCallbackIsIdempotentForTheInstalledOwner()
       throws Exception {
     File indexDir = Files.createTempDirectory("replicate-consumer-retry").toFile();
     RealtimeSegmentDataManager consumer = mock(RealtimeSegmentDataManager.class);
-    when(consumer.getReplicateFence()).thenReturn("incarnation:2");
-    LifecycleTableDataManager table = newReplicateConsumerTable(indexDir, consumer, "Server_A", 2);
-    table.registerSegment(LifecycleTableDataManager.SEGMENT_NAME, consumer);
+    when(consumer.getReplicateFence()).thenReturn("current-owner");
+    LifecycleTableDataManager table = newReplicateConsumerTable(indexDir, consumer, "Server_A", "current-owner");
     try {
-      assertTrue(table.ensureReplicateConsumer(LifecycleTableDataManager.SEGMENT_NAME, "incarnation:2"));
-      assertTrue(table.ensureReplicateConsumer(LifecycleTableDataManager.SEGMENT_NAME, "incarnation:2"));
-      verify(table, never()).addConsumingSegment(anyString());
-      verify(consumer, never()).offload();
-    } finally {
-      table.shutDown();
-      FileUtils.deleteDirectory(indexDir);
-    }
-  }
-
-  @DataProvider
-  public Object[][] invalidReplicateConsumerRequests() {
-    return new Object[][]{{"Server_B", "incarnation:2"}, {"Server_A", "incarnation:1"}};
-  }
-
-  @Test(dataProvider = "invalidReplicateConsumerRequests")
-  public void testEnsureReplicateConsumerRejectsWrongTargetOrStaleFence(String owner, String requestFence)
-      throws Exception {
-    File indexDir = Files.createTempDirectory("replicate-consumer-stale").toFile();
-    RealtimeSegmentDataManager consumer = mock(RealtimeSegmentDataManager.class);
-    when(consumer.getReplicateFence()).thenReturn("incarnation:2");
-    LifecycleTableDataManager table = newReplicateConsumerTable(indexDir, consumer, owner, 2);
-    table.registerSegment(LifecycleTableDataManager.SEGMENT_NAME, consumer);
-    try {
-      assertFalse(table.ensureReplicateConsumer(LifecycleTableDataManager.SEGMENT_NAME, requestFence));
-      verify(table, never()).addConsumingSegment(anyString());
+      table.addConsumingSegment(LifecycleTableDataManager.SEGMENT_NAME);
+      table.addConsumingSegment(LifecycleTableDataManager.SEGMENT_NAME);
+      assertEquals(table.getSegmentDataManager(LifecycleTableDataManager.SEGMENT_NAME), consumer);
+      verify(consumer).startConsumption();
       verify(consumer, never()).offload();
     } finally {
       table.shutDown();
@@ -180,28 +157,47 @@ public class RealtimeTableDataManagerTest {
   }
 
   @Test
-  public void testEnsureReplicateConsumerReplacesTheManagerRetainedAcrossHandoff()
+  public void testNativeConsumingCallbackRejectsAnUnassignedServer()
+      throws Exception {
+    File indexDir = Files.createTempDirectory("replicate-consumer-unassigned").toFile();
+    RealtimeSegmentDataManager consumer = mock(RealtimeSegmentDataManager.class);
+    LifecycleTableDataManager table = newReplicateConsumerTable(indexDir, consumer, "Server_B", "current-owner");
+    try {
+      table.addConsumingSegment(LifecycleTableDataManager.SEGMENT_NAME);
+      assertEquals(table.getNumSegments(), 0);
+      verify(table, never()).createRealtimeSegmentDataManager(any(), any(), any(), any(), any(), any(), any(), any(),
+          any());
+      verify(consumer, never()).startConsumption();
+    } finally {
+      table.shutDown();
+      FileUtils.deleteDirectory(indexDir);
+    }
+  }
+
+  @Test
+  public void testNativeConsumingCallbackReplacesTheManagerRetainedAcrossHandoff()
       throws Exception {
     File indexDir = Files.createTempDirectory("replicate-consumer-replace").toFile();
     RealtimeSegmentDataManager oldConsumer = mock(RealtimeSegmentDataManager.class);
-    when(oldConsumer.getReplicateFence()).thenReturn("incarnation:1");
+    when(oldConsumer.getReplicateFence()).thenReturn("previous-owner");
+    when(oldConsumer.decreaseReferenceCount()).thenReturn(true);
+    MutableSegment oldSegment = mock(MutableSegment.class);
+    when(oldConsumer.getSegment()).thenReturn(oldSegment);
+    when(oldSegment.getSegmentMetadata()).thenReturn(mock(SegmentMetadata.class));
+    // DISCARD leaves an old mutable manager registered, and the native state accessor still reports CONSUMING.
+    when(oldConsumer.getConsumerState()).thenReturn(ConsumerState.CONSUMING);
     RealtimeSegmentDataManager replacement = mock(RealtimeSegmentDataManager.class);
-    when(replacement.getReplicateFence()).thenReturn("incarnation:3");
-    when(replacement.getConsumerState()).thenReturn(ConsumerState.CONSUMING);
-    LifecycleTableDataManager table = newReplicateConsumerTable(indexDir, oldConsumer, "Server_A", 3);
+    when(replacement.getReplicateFence()).thenReturn("returning-owner");
+    LifecycleTableDataManager table = newReplicateConsumerTable(indexDir, replacement, "Server_A", "returning-owner");
     table.registerSegment(LifecycleTableDataManager.SEGMENT_NAME, oldConsumer);
-    doAnswer(invocation -> {
-      table.registerSegment(LifecycleTableDataManager.SEGMENT_NAME, replacement);
-      return null;
-    }).when(table).addConsumingSegment(LifecycleTableDataManager.SEGMENT_NAME);
     try {
-      assertTrue(table.ensureReplicateConsumer(LifecycleTableDataManager.SEGMENT_NAME, "incarnation:3"));
-      var lifecycle = inOrder(oldConsumer, table);
+      table.addConsumingSegment(LifecycleTableDataManager.SEGMENT_NAME);
+      var lifecycle = inOrder(oldConsumer, replacement);
       lifecycle.verify(oldConsumer).offload();
-      lifecycle.verify(table).addConsumingSegment(LifecycleTableDataManager.SEGMENT_NAME);
+      lifecycle.verify(replacement).startConsumption();
       assertEquals(table.getSegmentDataManager(LifecycleTableDataManager.SEGMENT_NAME), replacement);
-      assertTrue(table.ensureReplicateConsumer(LifecycleTableDataManager.SEGMENT_NAME, "incarnation:3"));
-      verify(table).addConsumingSegment(LifecycleTableDataManager.SEGMENT_NAME);
+      table.addConsumingSegment(LifecycleTableDataManager.SEGMENT_NAME);
+      verify(replacement).startConsumption();
       verify(replacement, never()).offload();
     } finally {
       table.shutDown();
@@ -210,18 +206,20 @@ public class RealtimeTableDataManagerTest {
   }
 
   @Test
-  public void testEnsureReplicateConsumerNeverOffloadsANewerLocalGeneration()
+  public void testStaleNativeConsumingCallbackNeverOffloadsTheCurrentOwner()
       throws Exception {
-    File indexDir = Files.createTempDirectory("replicate-consumer-newer").toFile();
+    File indexDir = Files.createTempDirectory("replicate-consumer-stale").toFile();
     RealtimeSegmentDataManager consumer = mock(RealtimeSegmentDataManager.class);
-    when(consumer.getReplicateFence()).thenReturn("incarnation:3");
-    when(consumer.getReplicateOwnerGeneration()).thenReturn(3L);
-    LifecycleTableDataManager table = newReplicateConsumerTable(indexDir, consumer, "Server_A", 2);
+    when(consumer.getReplicateFence()).thenReturn("current-owner");
+    LifecycleTableDataManager table = newReplicateConsumerTable(indexDir, consumer, "Server_A", "current-owner");
+    SegmentZKMetadata initial = replicateConsumerMetadata("previous-owner");
+    SegmentZKMetadata current = replicateConsumerMetadata("current-owner");
+    doReturn(initial, current).when(table).fetchZKMetadata(LifecycleTableDataManager.SEGMENT_NAME);
     table.registerSegment(LifecycleTableDataManager.SEGMENT_NAME, consumer);
     try {
-      assertFalse(table.ensureReplicateConsumer(LifecycleTableDataManager.SEGMENT_NAME, "incarnation:2"));
+      table.addConsumingSegment(LifecycleTableDataManager.SEGMENT_NAME);
       verify(consumer, never()).offload();
-      verify(table, never()).addConsumingSegment(anyString());
+      verify(consumer, never()).startConsumption();
       assertEquals(table.getSegmentDataManager(LifecycleTableDataManager.SEGMENT_NAME), consumer);
     } finally {
       table.shutDown();
@@ -230,43 +228,47 @@ public class RealtimeTableDataManagerTest {
   }
 
   @Test
-  public void testEnsureReplicateConsumerDoesNotAcknowledgeAnOwnershipChangeDuringAdmission()
+  public void testNativeConsumingCallbackRechecksOwnershipAfterOffload()
       throws Exception {
-    File indexDir = Files.createTempDirectory("replicate-consumer-admission").toFile();
+    File indexDir = Files.createTempDirectory("replicate-consumer-offload").toFile();
     RealtimeSegmentDataManager consumer = mock(RealtimeSegmentDataManager.class);
-    when(consumer.getReplicateFence()).thenReturn("incarnation:3");
-    LifecycleTableDataManager table = newReplicateConsumerTable(indexDir, consumer, "Server_A", 2);
-    doAnswer(invocation -> {
-      table.registerSegment(LifecycleTableDataManager.SEGMENT_NAME, consumer);
-      return null;
-    }).when(table).addConsumingSegment(LifecycleTableDataManager.SEGMENT_NAME);
-    try {
-      assertFalse(table.ensureReplicateConsumer(LifecycleTableDataManager.SEGMENT_NAME, "incarnation:2"));
-      assertEquals(table.getSegmentDataManager(LifecycleTableDataManager.SEGMENT_NAME), consumer);
-      verify(consumer, never()).offload();
-    } finally {
-      table.shutDown();
-      FileUtils.deleteDirectory(indexDir);
-    }
-  }
-
-  @Test
-  public void testEnsureReplicateConsumerDoesNotAcknowledgeAFailedReplacement()
-      throws Exception {
-    File indexDir = Files.createTempDirectory("replicate-consumer-failed").toFile();
-    RealtimeSegmentDataManager consumer = mock(RealtimeSegmentDataManager.class);
-    when(consumer.getReplicateFence()).thenReturn("incarnation:2");
-    LifecycleTableDataManager table = newReplicateConsumerTable(indexDir, consumer, "Server_A", 2);
-    when(consumer.getConsumerState()).thenReturn(ConsumerState.NOT_CONSUMING);
+    when(consumer.getReplicateFence()).thenReturn("previous-owner");
+    LifecycleTableDataManager table = newReplicateConsumerTable(indexDir, consumer, "Server_A", "current-owner");
     table.registerSegment(LifecycleTableDataManager.SEGMENT_NAME, consumer);
+    HelixDataAccessor accessor = table.getHelixManager().getHelixDataAccessor();
+    IdealState idealState = accessor.getProperty(accessor.keyBuilder().idealStates(table.getTableName()));
     doAnswer(invocation -> {
-      table.registerSegment(LifecycleTableDataManager.SEGMENT_NAME, consumer);
+      idealState.setInstanceStateMap(LifecycleTableDataManager.SEGMENT_NAME,
+          Map.of("Server_B", CommonConstants.Helix.StateModel.SegmentStateModel.CONSUMING));
       return null;
-    }).when(table).addConsumingSegment(LifecycleTableDataManager.SEGMENT_NAME);
+    }).when(consumer).offload();
     try {
-      assertFalse(table.ensureReplicateConsumer(LifecycleTableDataManager.SEGMENT_NAME, "incarnation:2"));
+      table.addConsumingSegment(LifecycleTableDataManager.SEGMENT_NAME);
       verify(consumer).offload();
-      verify(table).addConsumingSegment(LifecycleTableDataManager.SEGMENT_NAME);
+      verify(consumer, never()).startConsumption();
+      assertEquals(table.getNumSegments(), 0);
+    } finally {
+      table.shutDown();
+      FileUtils.deleteDirectory(indexDir);
+    }
+  }
+
+  @Test
+  public void testNativeConsumingCallbackDiscardsConstructionForASupersededOwner()
+      throws Exception {
+    File indexDir = Files.createTempDirectory("replicate-consumer-construction").toFile();
+    RealtimeSegmentDataManager consumer = mock(RealtimeSegmentDataManager.class);
+    LifecycleTableDataManager table = newReplicateConsumerTable(indexDir, consumer, "Server_A", "current-owner");
+    doAnswer(invocation -> {
+      doReturn(replicateConsumerMetadata("replacement-owner")).when(table)
+          .fetchZKMetadata(LifecycleTableDataManager.SEGMENT_NAME);
+      return consumer;
+    }).when(table).createRealtimeSegmentDataManager(any(), any(), any(), any(), any(), any(), any(), any(), any());
+    try {
+      table.addConsumingSegment(LifecycleTableDataManager.SEGMENT_NAME);
+      verify(consumer).destroy();
+      verify(consumer, never()).startConsumption();
+      assertEquals(table.getNumSegments(), 0);
     } finally {
       table.shutDown();
       FileUtils.deleteDirectory(indexDir);
@@ -280,63 +282,43 @@ public class RealtimeTableDataManagerTest {
   }
 
   @Test(dataProvider = "pausedReplicateConsumerRequests")
-  public void testEnsureReplicateConsumerRespectsPause(String field, String value)
+  public void testNativeConsumingCallbackRespectsPause(String field, String value)
       throws Exception {
     File indexDir = Files.createTempDirectory("replicate-consumer-pause").toFile();
     RealtimeSegmentDataManager consumer = mock(RealtimeSegmentDataManager.class);
-    when(consumer.getReplicateFence()).thenReturn("incarnation:2");
-    LifecycleTableDataManager table = newReplicateConsumerTable(indexDir, consumer, "Server_A", 2);
+    LifecycleTableDataManager table = newReplicateConsumerTable(indexDir, consumer, "Server_A", "current-owner");
     HelixDataAccessor accessor = table.getHelixManager().getHelixDataAccessor();
     IdealState idealState = accessor.getProperty(accessor.keyBuilder().idealStates(table.getTableName()));
     idealState.getRecord().setSimpleField(field, value);
-    table.registerSegment(LifecycleTableDataManager.SEGMENT_NAME, consumer);
     try {
-      assertFalse(table.ensureReplicateConsumer(LifecycleTableDataManager.SEGMENT_NAME, "incarnation:2"));
+      table.addConsumingSegment(LifecycleTableDataManager.SEGMENT_NAME);
       verify(consumer, never()).offload();
-      verify(table, never()).addConsumingSegment(anyString());
+      verify(consumer, never()).startConsumption();
+      assertEquals(table.getNumSegments(), 0);
     } finally {
       table.shutDown();
       FileUtils.deleteDirectory(indexDir);
     }
   }
 
-  @Test
-  public void testEnsureReplicateConsumerRechecksOwnershipAfterOffload()
-      throws Exception {
-    File indexDir = Files.createTempDirectory("replicate-consumer-offload").toFile();
-    RealtimeSegmentDataManager consumer = mock(RealtimeSegmentDataManager.class);
-    when(consumer.getReplicateFence()).thenReturn("incarnation:1");
-    LifecycleTableDataManager table = newReplicateConsumerTable(indexDir, consumer, "Server_A", 2);
-    table.registerSegment(LifecycleTableDataManager.SEGMENT_NAME, consumer);
-    HelixDataAccessor accessor = table.getHelixManager().getHelixDataAccessor();
-    IdealState idealState = accessor.getProperty(accessor.keyBuilder().idealStates(table.getTableName()));
-    doAnswer(invocation -> {
-      idealState.setInstanceStateMap(LifecycleTableDataManager.SEGMENT_NAME,
-          Map.of("Server_B", CommonConstants.Helix.StateModel.SegmentStateModel.CONSUMING));
-      return null;
-    }).when(consumer).offload();
-    try {
-      assertFalse(table.ensureReplicateConsumer(LifecycleTableDataManager.SEGMENT_NAME, "incarnation:2"));
-      verify(consumer).offload();
-      verify(table, never()).addConsumingSegment(anyString());
-    } finally {
-      table.shutDown();
-      FileUtils.deleteDirectory(indexDir);
-    }
-  }
-
-  private static LifecycleTableDataManager newReplicateConsumerTable(File indexDir,
-      RealtimeSegmentDataManager consumer, String owner, long generation)
-      throws Exception {
-    ServerMetrics.register(mock(ServerMetrics.class));
-    when(consumer.getConsumerState()).thenReturn(ConsumerState.CONSUMING);
-    LifecycleTableDataManager table = spy(new LifecycleTableDataManager(indexDir, consumer, false, () -> { }));
+  private static SegmentZKMetadata replicateConsumerMetadata(String fence) {
     SegmentZKMetadata metadata = new SegmentZKMetadata(LifecycleTableDataManager.SEGMENT_NAME);
     metadata.setStatus(CommonConstants.Segment.Realtime.Status.IN_PROGRESS);
     metadata.setReplicateMode(true);
-    metadata.setReplicateIncarnation("incarnation");
-    metadata.setReplicateOwnerGeneration(generation);
-    doReturn(metadata).when(table).fetchZKMetadata(LifecycleTableDataManager.SEGMENT_NAME);
+    metadata.setReplicateFence(fence);
+    return metadata;
+  }
+
+  private static LifecycleTableDataManager newReplicateConsumerTable(File indexDir,
+      RealtimeSegmentDataManager consumer, String owner, String fence)
+      throws Exception {
+    ServerMetrics.register(mock(ServerMetrics.class));
+    MutableSegment mutableSegment = mock(MutableSegment.class);
+    when(consumer.getSegment()).thenReturn(mutableSegment);
+    when(mutableSegment.getSegmentMetadata()).thenReturn(mock(SegmentMetadata.class));
+    when(consumer.decreaseReferenceCount()).thenReturn(true);
+    LifecycleTableDataManager table = spy(new LifecycleTableDataManager(indexDir, consumer, false, () -> { }));
+    doReturn(replicateConsumerMetadata(fence)).when(table).fetchZKMetadata(LifecycleTableDataManager.SEGMENT_NAME);
     HelixManager helix = mock(HelixManager.class);
     HelixDataAccessor accessor = mock(HelixDataAccessor.class);
     PropertyKey.Builder keys = new PropertyKey.Builder("cluster");

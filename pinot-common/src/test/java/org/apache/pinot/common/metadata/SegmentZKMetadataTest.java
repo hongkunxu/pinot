@@ -56,6 +56,18 @@ public class SegmentZKMetadataTest {
   }
 
   @Test
+  public void testReplicateFenceReadsLegacyMetadata() {
+    ZNRecord record = new ZNRecord("segment");
+    record.setSimpleField("segment.realtime.replicateIncarnation", "legacy");
+    record.setLongField("segment.realtime.replicateOwnerGeneration", 4);
+    SegmentZKMetadata metadata = new SegmentZKMetadata(record);
+    assertEquals(metadata.getReplicateFence(), "legacy:4");
+
+    metadata.setReplicateFence("replacement");
+    assertEquals(new SegmentZKMetadata(metadata.toZNRecord()).getReplicateFence(), "replacement");
+  }
+
+  @Test
   public void realtimeSegmentZKMetadataConversionTest()
       throws IOException {
 

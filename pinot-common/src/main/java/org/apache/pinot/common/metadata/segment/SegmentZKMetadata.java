@@ -390,46 +390,21 @@ public class SegmentZKMetadata implements ZKMetadata {
     setValue(Segment.Realtime.REPLICATE_SEALED_OWNER, value);
   }
 
-  @Nullable
-  public String getReplicateSourceIdentity() {
-    return _simpleFields.get(Segment.Realtime.REPLICATE_SOURCE_IDENTITY);
-  }
-
-  public void setReplicateSourceIdentity(String value) {
-    setValue(Segment.Realtime.REPLICATE_SOURCE_IDENTITY, value);
-  }
-
-  @Nullable
-  public String getReplicateIngestionProfile() {
-    return _simpleFields.get(Segment.Realtime.REPLICATE_INGESTION_PROFILE);
-  }
-
-  public void setReplicateIngestionProfile(String value) {
-    setValue(Segment.Realtime.REPLICATE_INGESTION_PROFILE, value);
-  }
-
-  @Nullable
-  public String getReplicateIncarnation() {
-    return _simpleFields.get(Segment.Realtime.REPLICATE_INCARNATION);
-  }
-
-  /// Identifies the segment incarnation and the generation of its current owner.
+  /// Identifies the current assignment. Changes when a segment is created or its consumer is replaced.
   @Nullable
   public String getReplicateFence() {
-    String incarnation = getReplicateIncarnation();
-    return incarnation != null ? incarnation + ":" + getReplicateOwnerGeneration() : null;
+    String fence = _simpleFields.get(Segment.Realtime.REPLICATE_FENCE);
+    if (fence != null) {
+      return fence;
+    }
+    // A consumer running before the metadata format changed still reports its original fence.
+    String incarnation = _simpleFields.get("segment.realtime.replicateIncarnation");
+    return incarnation != null
+        ? incarnation + ":" + _znRecord.getLongField("segment.realtime.replicateOwnerGeneration", 0) : null;
   }
 
-  public void setReplicateIncarnation(String value) {
-    setValue(Segment.Realtime.REPLICATE_INCARNATION, value);
-  }
-
-  public long getReplicateOwnerGeneration() {
-    return _znRecord.getLongField(Segment.Realtime.REPLICATE_OWNER_GENERATION, 0);
-  }
-
-  public void setReplicateOwnerGeneration(long generation) {
-    setNonNegativeValue(Segment.Realtime.REPLICATE_OWNER_GENERATION, generation);
+  public void setReplicateFence(String value) {
+    setValue(Segment.Realtime.REPLICATE_FENCE, value);
   }
 
   public List<String> getReplicatePreviousOwners() {
@@ -447,14 +422,6 @@ public class SegmentZKMetadata implements ZKMetadata {
 
   public void setReplicateFanoutPending(boolean pending) {
     setValue(Segment.Realtime.REPLICATE_FANOUT_PENDING, pending ? Boolean.TRUE : null);
-  }
-
-  public boolean isReplicatePauseless() {
-    return _znRecord.getBooleanField(Segment.Realtime.REPLICATE_PAUSELESS, false);
-  }
-
-  public void setReplicatePauseless(boolean pauseless) {
-    setValue(Segment.Realtime.REPLICATE_PAUSELESS, pauseless);
   }
 
   /* FOR PARALLEL PUSH PROTECTION */

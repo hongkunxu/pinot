@@ -102,6 +102,7 @@ import org.apache.pinot.spi.stream.PartitionGroupConsumer;
 import org.apache.pinot.spi.stream.PartitionGroupConsumptionStatus;
 import org.apache.pinot.spi.stream.PermanentConsumerException;
 import org.apache.pinot.spi.stream.RetriableDecodeException;
+import org.apache.pinot.spi.stream.StreamConfig;
 import org.apache.pinot.spi.stream.StreamConfigProperties;
 import org.apache.pinot.spi.stream.StreamMessage;
 import org.apache.pinot.spi.stream.StreamMessageDecoder;
@@ -198,6 +199,35 @@ public class RealtimeSegmentDataManagerTest {
   private FakeRealtimeSegmentDataManager createFakeSegmentManager()
       throws Exception {
     return createFakeSegmentManager(false, new TimeSupplier(), null, null, null);
+  }
+
+  @Test
+  public void testReplicateConsumerRetainsNativeStartupAndDataLossHandling()
+      throws Exception {
+    TableConfig tableConfig = createTableConfig();
+    tableConfig.setUpsertConfig(null);
+    tableConfig.getIndexingConfig().getStreamConfigs().put("auto.offset.reset", "earliest");
+    SegmentZKMetadata metadata = createZkMetadata();
+    metadata.setReplicateMode(true);
+    metadata.setReplicateFence("owner-token");
+    RealtimeTableDataManager tableDataManager = createTableDataManager(tableConfig);
+    Map<Integer, ConsumerCoordinator> coordinators =
+        Map.of(PARTITION_GROUP_ID, new ConsumerCoordinator(false, tableDataManager));
+    // The fake factory provides only the native consumer and metadata APIs.
+    try (FakeRealtimeSegmentDataManager manager = new FakeRealtimeSegmentDataManager(metadata, tableConfig,
+        tableDataManager, new File(TEMP_DIR, REALTIME_TABLE_NAME).getAbsolutePath(), Fixtures.createSchema(),
+        SEGMENT_NAME, coordinators, mock(ServerMetrics.class), new TimeSupplier())) {
+      assertEquals(((LongMsgOffset) manager.getCurrentOffset()).getOffset(), START_OFFSET_VALUE);
+      Field streamConfigField = RealtimeSegmentDataManager.class.getDeclaredField("_streamConfig");
+      streamConfigField.setAccessible(true);
+      StreamConfig streamConfig = (StreamConfig) streamConfigField.get(manager);
+      assertEquals(streamConfig.getStreamConfigsMap().get("auto.offset.reset"), "earliest");
+      assertEquals(manager.getReplicateFence(), "owner-token");
+      MessageBatch<?> batch = mock(MessageBatch.class);
+      when(batch.hasDataLoss()).thenReturn(true);
+      manager.reportDataLoss(batch);
+      verify(tableDataManager).addSegmentError(eq(SEGMENT_NAME_STR), any(SegmentErrorInfo.class));
+    }
   }
 
   @Test

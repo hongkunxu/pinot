@@ -26,10 +26,8 @@ import java.util.List;
 import java.util.Map;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicInteger;
-import javax.annotation.Nullable;
 import org.apache.kafka.clients.consumer.ConsumerRecord;
 import org.apache.kafka.clients.consumer.ConsumerRecords;
-import org.apache.kafka.clients.consumer.InvalidOffsetException;
 import org.apache.kafka.common.header.Header;
 import org.apache.kafka.common.header.Headers;
 import org.apache.kafka.common.utils.Bytes;
@@ -41,11 +39,9 @@ import org.apache.pinot.spi.data.readers.GenericRow;
 import org.apache.pinot.spi.stream.BytesStreamMessage;
 import org.apache.pinot.spi.stream.LongMsgOffset;
 import org.apache.pinot.spi.stream.PartitionGroupConsumer;
-import org.apache.pinot.spi.stream.PermanentConsumerException;
 import org.apache.pinot.spi.stream.StreamConfig;
 import org.apache.pinot.spi.stream.StreamMessageMetadata;
 import org.apache.pinot.spi.stream.StreamPartitionMsgOffset;
-import org.apache.pinot.spi.stream.TransientConsumerException;
 import org.apache.pinot.spi.utils.retry.RetryPolicy;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
@@ -58,7 +54,6 @@ public class KafkaPartitionLevelConsumer extends KafkaPartitionLevelConnectionHa
   // whose first record is past the requested offset (every transaction on a low-traffic transactional topic),
   // so an unhealthy broker would otherwise emit one WARN per poll.
   private static final long LOG_START_OFFSET_LOOKUP_FAILURE_LOG_INTERVAL_MS = TimeUnit.MINUTES.toMillis(1);
-  private final boolean _strictReplay;
 
   // Offset the consumer is positioned to read NEXT. -1 means the consumer has not been
   // positioned for any caller-requested startOffset yet (we have not issued a seek).
@@ -92,18 +87,12 @@ public class KafkaPartitionLevelConsumer extends KafkaPartitionLevelConnectionHa
   private final AtomicInteger _suppressedLogStartOffsetLookupFailures = new AtomicInteger();
 
   public KafkaPartitionLevelConsumer(String clientId, StreamConfig streamConfig, int partition) {
-    this(clientId, streamConfig, partition, null, false);
+    super(clientId, streamConfig, partition);
   }
 
   public KafkaPartitionLevelConsumer(String clientId, StreamConfig streamConfig, int partition,
       RetryPolicy retryPolicy) {
-    this(clientId, streamConfig, partition, retryPolicy, false);
-  }
-
-  KafkaPartitionLevelConsumer(String clientId, StreamConfig streamConfig, int partition,
-      @Nullable RetryPolicy retryPolicy, boolean strictReplay) {
-    super(clientId, streamConfig, partition, retryPolicy, strictReplay);
-    _strictReplay = strictReplay;
+    super(clientId, streamConfig, partition, retryPolicy);
   }
 
   @Override
@@ -136,15 +125,7 @@ public class KafkaPartitionLevelConsumer extends KafkaPartitionLevelConnectionHa
       _nextReadOffset = startOffset;
     }
 
-    ConsumerRecords<Bytes, Bytes> consumerRecords;
-    try {
-      consumerRecords = _consumer.poll(Duration.ofMillis(timeoutMs));
-    } catch (InvalidOffsetException e) {
-      if (_strictReplay) {
-        throw new PermanentConsumerException(e);
-      }
-      throw e;
-    }
+    ConsumerRecords<Bytes, Bytes> consumerRecords = _consumer.poll(Duration.ofMillis(timeoutMs));
     List<ConsumerRecord<Bytes, Bytes>> records = consumerRecords.records(_topicPartition);
     _lastFetchStartOffset = startOffset;
     _lastFetchReturnedRecords = !records.isEmpty();
@@ -186,9 +167,6 @@ public class KafkaPartitionLevelConsumer extends KafkaPartitionLevelConnectionHa
       try {
         currentPosition = _consumer.position(_topicPartition, Duration.ofMillis(timeoutMs));
       } catch (Exception e) {
-        if (_strictReplay && e instanceof InvalidOffsetException) {
-          throw new PermanentConsumerException(e);
-        }
         if (LOGGER.isDebugEnabled()) {
           LOGGER.debug("Failed to read consumer position after empty poll on {}", _topicPartition, e);
         }
@@ -206,20 +184,10 @@ public class KafkaPartitionLevelConsumer extends KafkaPartitionLevelConnectionHa
     // contiguous stream of user records legitimately has offset gaps. Real data loss only
     // happens when the requested startOffset is below the log's start offset, i.e. the broker
     // has already deleted (via retention or truncation) records at or after startOffset. For
-    // ordinary read_committed consumers we do not look up the log start for these expected gaps.
+    // read_committed we never flag loss because aborted-record gaps are always expected.
     boolean hasDataLoss = false;
-    if ((_strictReplay || !_isReadCommitted) && firstOffset > startOffset) {
-      long logStartOffset = getLogStartOffset(timeoutMs);
-      hasDataLoss = logStartOffset > startOffset;
-      if (_strictReplay) {
-        if (hasDataLoss) {
-          throw new PermanentConsumerException("Kafka no longer retains the replay offset");
-        }
-        if (logStartOffset == Long.MIN_VALUE) {
-          throw new TransientConsumerException(
-              new IllegalStateException("Could not validate a Kafka replay offset gap"));
-        }
-      }
+    if (!_isReadCommitted && firstOffset > startOffset) {
+      hasDataLoss = getLogStartOffset(timeoutMs) > startOffset;
     }
     return new KafkaMessageBatch(filteredRecords, records.size(), offsetOfNextBatch, firstOffset, lastMessageMetadata,
         hasDataLoss, batchSizeInBytes);

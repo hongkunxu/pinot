@@ -32,7 +32,6 @@ import java.util.List;
 import java.util.Map;
 import java.util.Properties;
 import java.util.Set;
-import java.util.TreeSet;
 import java.util.concurrent.Semaphore;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicReference;
@@ -54,7 +53,6 @@ import org.apache.kafka.common.serialization.ByteArraySerializer;
 import org.apache.pinot.common.assignment.ReplicateModeAssignmentUtils;
 import org.apache.pinot.common.metadata.segment.SegmentZKMetadata;
 import org.apache.pinot.common.utils.LLCSegmentName;
-import org.apache.pinot.common.utils.helix.HelixHelper;
 import org.apache.pinot.controller.ControllerConf;
 import org.apache.pinot.controller.helix.core.realtime.PinotLLCRealtimeSegmentManager;
 import org.apache.pinot.controller.util.SegmentArtifactUtils;
@@ -90,6 +88,7 @@ import static org.apache.pinot.spi.utils.CommonConstants.Segment.Realtime.Status
 import static org.apache.pinot.spi.utils.CommonConstants.Segment.Realtime.Status.IN_PROGRESS;
 import static org.testng.Assert.assertEquals;
 import static org.testng.Assert.assertFalse;
+import static org.testng.Assert.assertNotEquals;
 import static org.testng.Assert.assertNotNull;
 import static org.testng.Assert.assertTrue;
 
@@ -273,7 +272,7 @@ public class KafkaReplicateModeIntegrationTest extends BaseClusterIntegrationTes
       TestUtils.waitForCondition(() -> _helixResourceManager.getSegmentZKMetadata(table, segment).getStatus() == DONE,
           100L, WAIT_MS, "The healthy owner did not commit after Kafka trimmed the prefix", Duration.ofSeconds(10));
       SegmentZKMetadata completed = _helixResourceManager.getSegmentZKMetadata(table, segment);
-      assertEquals(completed.getReplicateSealedOwner(), owner);
+      assertEquals(completed.getReplicateFence(), initial.getReplicateFence());
       assertEquals(completed.getStartOffset(), initial.getStartOffset());
       assertEquals(completed.getEndOffset(), Integer.toString(ROWS_PER_PHASE));
       assertEquals(completed.getTotalDocs(), (long) ROWS_PER_PHASE);
@@ -498,9 +497,13 @@ public class KafkaReplicateModeIntegrationTest extends BaseClusterIntegrationTes
 
       stopTestServer(firstOwner, stopped);
       String secondOwner = awaitReplacement(table, segment, firstOwner);
+      String secondFence = _helixResourceManager.getSegmentZKMetadata(table, segment).getReplicateFence();
+      assertNotEquals(secondFence, original.getReplicateFence());
       awaitExactRows(rawTable, ROWS_PER_PHASE, false);
       stopTestServer(secondOwner, stopped);
       String thirdOwner = awaitReplacement(table, segment, secondOwner);
+      String thirdFence = _helixResourceManager.getSegmentZKMetadata(table, segment).getReplicateFence();
+      assertNotEquals(thirdFence, secondFence);
       assertFalse(thirdOwner.equals(firstOwner));
       awaitExactRows(rawTable, ROWS_PER_PHASE, false);
 
@@ -512,25 +515,15 @@ public class KafkaReplicateModeIntegrationTest extends BaseClusterIntegrationTes
           "A recovered candidate must remain eligible for the same segment");
       SegmentZKMetadata reassigned = _helixResourceManager.getSegmentZKMetadata(table, segment);
       assertEquals(reassigned.getStartOffset(), original.getStartOffset());
-      assertEquals(reassigned.getReplicateIncarnation(), original.getReplicateIncarnation());
-      assertEquals(reassigned.getReplicateOwnerGeneration(), original.getReplicateOwnerGeneration() + 3);
+      assertNotNull(reassigned.getReplicateFence());
+      assertNotEquals(reassigned.getReplicateFence(), original.getReplicateFence());
+      assertNotEquals(reassigned.getReplicateFence(), secondFence);
+      assertNotEquals(reassigned.getReplicateFence(), thirdFence);
       assertEquals(new HashSet<>(ReplicateModeAssignmentUtils.getReplicas(
           _helixResourceManager.getTableIdealState(table), 0)), candidates);
 
-      // Replay an unfinished installation after Controller restart. An already-installed generation is idempotent.
-      HelixHelper.updateIdealState(_helixManager, table, state -> {
-        List<String> pending = state.getRecord().getListField("replicatePendingSegments");
-        Set<String> work = pending != null ? new TreeSet<>(pending) : new TreeSet<>();
-        work.add(segment);
-        state.getRecord().setListField("replicatePendingSegments", new ArrayList<>(work));
-        return state;
-      });
+      // Controller restart leaves the native Helix assignment and its current authorization intact.
       restartController();
-      TestUtils.waitForCondition(() -> {
-        List<String> pending = _helixResourceManager.getTableIdealState(table).getRecord()
-            .getListField("replicatePendingSegments");
-        return pending == null || !pending.contains(segment);
-      }, 100L, WAIT_MS, "Controller restart stranded the durable handoff", Duration.ofSeconds(10));
       assertEquals(awaitConsumer(table, segment), firstOwner);
       assertEquals(_helixResourceManager.getSegmentZKMetadata(table, segment).getReplicateFence(),
           reassigned.getReplicateFence());
@@ -694,7 +687,8 @@ public class KafkaReplicateModeIntegrationTest extends BaseClusterIntegrationTes
       SegmentZKMetadata reassigned = _helixResourceManager.getSegmentZKMetadata(table, segment);
       assertEquals(reassigned.getStatus(), IN_PROGRESS);
       assertEquals(reassigned.getStartOffset(), initialMetadata.getStartOffset());
-      assertTrue(reassigned.getReplicateOwnerGeneration() > initialMetadata.getReplicateOwnerGeneration());
+      assertNotNull(reassigned.getReplicateFence());
+      assertNotEquals(reassigned.getReplicateFence(), initialMetadata.getReplicateFence());
       assertEquals(_helixResourceManager.getTableIdealState(table).getPartitionSet().size(), 1);
       awaitExactRows(rawTable, ROWS_PER_PHASE, false);
       assertFalse(newOwner.equals(oldOwner));

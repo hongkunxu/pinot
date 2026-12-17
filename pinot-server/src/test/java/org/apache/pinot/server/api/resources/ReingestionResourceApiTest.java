@@ -32,7 +32,6 @@ import org.apache.pinot.common.utils.FileUploadDownloadClient;
 import org.apache.pinot.common.utils.LLCSegmentName;
 import org.apache.pinot.core.data.manager.realtime.RealtimeTableDataManager;
 import org.apache.pinot.server.api.BaseResourceTest;
-import org.apache.pinot.spi.stream.PermanentConsumerException;
 import org.apache.pinot.spi.utils.CommonConstants.Segment.Realtime.Status;
 import org.mockito.stubbing.Answer;
 import org.testng.annotations.DataProvider;
@@ -63,31 +62,30 @@ public class ReingestionResourceApiTest extends BaseResourceTest {
   }
 
   @Test
-  public void testReplicateReplayReportsTypedTerminalFailureAcrossRequests() {
+  public void testReplicateReplayRequiresCurrentFenceAndCommittingSegment() {
     String segmentName = segmentName(0);
-    String incarnation = "terminal-replay";
+    String fence = "current-fence";
     SegmentZKMetadata metadata = segmentMetadata(segmentName);
     metadata.setReplicateMode(true);
-    metadata.setReplicateIncarnation(incarnation);
+    metadata.setReplicateFence(fence);
+    SegmentZKMetadata replacement = segmentMetadata(segmentName);
+    replacement.setReplicateMode(true);
+    replacement.setReplicateFence("replacement-fence");
     RealtimeTableDataManager dataManager = mock(RealtimeTableDataManager.class);
     when(dataManager.fetchZKMetadata(segmentName)).thenReturn(metadata);
-    when(dataManager.fetchZKMetadataNullable(segmentName)).thenReturn(metadata);
-    when(dataManager.fetchIndexLoadingConfig())
-        .thenThrow(new IllegalStateException("Wrapped failure", new PermanentConsumerException("Typed failure")));
+    when(dataManager.fetchZKMetadataNullable(segmentName)).thenReturn(replacement);
     _tableDataManagerMap.put(REINGESTION_REALTIME_TABLE_NAME, dataManager);
     try {
-      try (Response response = postReplicateReplay(segmentName, incarnation)) {
-        assertThat(response.getStatus()).isEqualTo(Response.Status.OK.getStatusCode());
-      }
-      waitForCondition(() -> !getJobs().contains(segmentName), "terminal replay to finish", 10, 10_000);
-      try (Response response = postReplicateReplay(segmentName, incarnation)) {
-        assertThat(response.getStatus()).isEqualTo(422);
-        assertThat(response.readEntity(String.class)).isEqualTo("REPLAY_INPUT_BLOCKED");
-      }
-      try (Response response = postReplicateReplay(segmentName, "other-incarnation")) {
-        assertThat(response.getStatus()).isEqualTo(Response.Status.CONFLICT.getStatusCode());
-      }
-      verify(dataManager).fetchIndexLoadingConfig();
+      assertThat(postReingestion(segmentName)).isEqualTo(Response.Status.CONFLICT.getStatusCode());
+      assertThat(postReplicateReplay(segmentName, "old-fence")).isEqualTo(Response.Status.CONFLICT.getStatusCode());
+      metadata.setStatus(Status.IN_PROGRESS);
+      assertThat(postReplicateReplay(segmentName, fence)).isEqualTo(Response.Status.CONFLICT.getStatusCode());
+
+      metadata.setStatus(Status.COMMITTING);
+      assertThat(postReplicateReplay(segmentName, fence)).isEqualTo(Response.Status.OK.getStatusCode());
+      waitForCondition(() -> !getJobs().contains(segmentName), "obsolete re-ingestion to finish", 10, 10_000);
+      verify(dataManager).fetchZKMetadataNullable(segmentName);
+      verify(dataManager, never()).fetchIndexLoadingConfig();
     } finally {
       _tableDataManagerMap.remove(REINGESTION_REALTIME_TABLE_NAME);
     }
@@ -270,10 +268,11 @@ public class ReingestionResourceApiTest extends BaseResourceTest {
     }
   }
 
-  private Response postReplicateReplay(String segmentName, String incarnation) {
-    return _webTarget.path("/reingestSegment/" + segmentName).request()
-        .header(FileUploadDownloadClient.CustomHeaders.REPLICATE_SEGMENT_INCARNATION, incarnation)
-        .post(Entity.json(""));
+  private int postReplicateReplay(String segmentName, String fence) {
+    try (Response response = _webTarget.path("/reingestSegment/" + segmentName).request()
+        .header(FileUploadDownloadClient.CustomHeaders.REPLICATE_SEGMENT_FENCE, fence).post(Entity.json(""))) {
+      return response.getStatus();
+    }
   }
 
   private String getJobs() {

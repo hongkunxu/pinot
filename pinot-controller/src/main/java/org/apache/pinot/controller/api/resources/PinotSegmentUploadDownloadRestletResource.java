@@ -577,7 +577,7 @@ public class PinotSegmentUploadDownloadRestletResource {
       ZKOperator zkOperator = new ZKOperator(_pinotHelixResourceManager, _controllerConf, _controllerMetrics);
       zkOperator.completeReingestedSegmentOperations(realtimeTableName, segmentMetadata, finalSegmentLocationURI,
           sourceDownloadURIStr, segmentDownloadURIStr, tempTarFile,
-          headers.getHeaderString(FileUploadDownloadClient.CustomHeaders.REPLICATE_SEGMENT_INCARNATION));
+          headers.getHeaderString(FileUploadDownloadClient.CustomHeaders.REPLICATE_SEGMENT_FENCE));
 
       return new SuccessResponse(
           "Successfully uploaded reingested segment: " + segmentName + " of table: " + realtimeTableName);

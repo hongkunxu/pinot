@@ -271,7 +271,7 @@ public class ServerSegmentCompletionProtocolHandler {
   }
 
   public void uploadReingestedSegment(String segmentName, String segmentStoreUri, File segmentTarFile,
-      @Nullable String replicateIncarnation)
+      @Nullable String replicateFence)
       throws Exception {
     String destUriStr = StringUtil.join(File.separator, segmentStoreUri, _rawTableName,
         SegmentCompletionUtils.generateTmpSegmentFileName(segmentName));
@@ -295,9 +295,9 @@ public class ServerSegmentCompletionProtocolHandler {
           FileUploadDownloadClient.FileUploadType.METADATA.name()));
       headers.add(new BasicHeader(FileUploadDownloadClient.CustomHeaders.DOWNLOAD_URI, destUriStr));
       headers.add(new BasicHeader(FileUploadDownloadClient.CustomHeaders.COPY_SEGMENT_TO_DEEP_STORE, "true"));
-      if (replicateIncarnation != null) {
-        headers.add(new BasicHeader(FileUploadDownloadClient.CustomHeaders.REPLICATE_SEGMENT_INCARNATION,
-            replicateIncarnation));
+      if (replicateFence != null) {
+        headers.add(new BasicHeader(FileUploadDownloadClient.CustomHeaders.REPLICATE_SEGMENT_FENCE,
+            replicateFence));
       }
 
       // Set table name parameter

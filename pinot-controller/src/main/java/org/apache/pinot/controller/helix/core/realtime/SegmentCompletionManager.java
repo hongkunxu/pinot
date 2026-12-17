@@ -120,7 +120,7 @@ public class SegmentCompletionManager {
     return _controllerMetrics;
   }
 
-  private record FsmEntry(SegmentCompletionFSM fsm, String fence, long generation, int metadataVersion) {
+  private record FsmEntry(SegmentCompletionFSM fsm, String fence, long metadataZxid) {
   }
 
   @Nullable
@@ -147,16 +147,16 @@ public class SegmentCompletionManager {
       return entry;
     }
     FsmEntry selected = _fsmMap.compute(segmentName, (key, existing) -> {
-      long generation = metadata.getReplicateOwnerGeneration();
-      int version = stat != null ? stat.getVersion() : 0;
-      if (existing != null && !Objects.equals(existing.fence(), fence) && existing.generation() > generation) {
+      long zxid = stat != null ? stat.getMzxid() : 0;
+      // A request that read older metadata must not evict a more recent assignment's FSM.
+      if (existing != null && existing.metadataZxid() > zxid) {
         return existing;
       }
       if (existing != null && Objects.equals(existing.fence(), fence)
-          && (metadata.getStatus() != Status.DONE || existing.metadataVersion() >= version)) {
+          && (metadata.getStatus() != Status.DONE || existing.metadataZxid() == zxid)) {
         return existing;
       }
-      return new FsmEntry(createFsm(segment, msgType, metadata), fence, generation, version);
+      return new FsmEntry(createFsm(segment, msgType, metadata), fence, zxid);
     });
     return Objects.equals(selected.fence(), fence) ? selected : null;
   }
@@ -177,8 +177,7 @@ public class SegmentCompletionManager {
     String realtimeTableName = TableNameBuilder.REALTIME.tableNameWithType(llcSegmentName.getTableName());
     TableConfig tableConfig = _segmentManager.getTableConfig(realtimeTableName);
     String factoryName;
-    boolean pauseless = segmentMetadata.isReplicateMode()
-        ? segmentMetadata.isReplicatePauseless() : PauselessConsumptionUtils.isPauselessEnabled(tableConfig);
+    boolean pauseless = PauselessConsumptionUtils.isPauselessEnabled(tableConfig);
     if (pauseless) {
       factoryName = _segmentCompletionConfig.getDefaultPauselessFsmScheme();
       _controllerMetrics.setValueOfTableGauge(realtimeTableName, ControllerGauge.PAUSELESS_CONSUMPTION_ENABLED, 1);
@@ -188,7 +187,9 @@ public class SegmentCompletionManager {
     }
 
     if (segmentMetadata.isReplicateMode()) {
-      factoryName = pauseless ? SegmentCompletionConfig.PAUSELESS_FSM_SCHEME
+      // A frozen range already began the pauseless commit protocol.
+      factoryName = pauseless || segmentMetadata.getStatus() == Status.COMMITTING
+          ? SegmentCompletionConfig.PAUSELESS_FSM_SCHEME
           : SegmentCompletionConfig.BLOCKING_FSM_SCHEME;
     }
 

@@ -195,15 +195,15 @@ public class ZKOperator {
 
   public void completeReingestedSegmentOperations(String realtimeTableName, SegmentMetadata segmentMetadata,
       URI finalSegmentLocationURI, String sourceDownloadURIStr, String segmentDownloadURIStr, File metadataTar,
-      @Nullable String replicateIncarnation)
+      @Nullable String replicateFence)
       throws Exception {
     completeReingestedSegmentOperations(realtimeTableName, segmentMetadata, finalSegmentLocationURI,
-        sourceDownloadURIStr, segmentDownloadURIStr, -1, metadataTar, replicateIncarnation);
+        sourceDownloadURIStr, segmentDownloadURIStr, -1, metadataTar, replicateFence);
   }
 
   private void completeReingestedSegmentOperations(String realtimeTableName, SegmentMetadata segmentMetadata,
       URI finalSegmentLocationURI, String sourceDownloadURIStr, String segmentDownloadURIStr, long segmentSizeInBytes,
-      @Nullable File metadataTar, @Nullable String replicateIncarnation)
+      @Nullable File metadataTar, @Nullable String replicateFence)
       throws Exception {
     String segmentName = segmentMetadata.getName();
     ZNRecord segmentMetadataZNRecord =
@@ -216,10 +216,10 @@ public class ZKOperator {
     SegmentZKMetadata segmentZKMetadata = new SegmentZKMetadata(segmentMetadataZNRecord);
     if (segmentZKMetadata.isReplicateMode()) {
       completeReplicateReplay(realtimeTableName, segmentMetadata, segmentZKMetadata, expectedVersion,
-          finalSegmentLocationURI, URIUtils.getUri(sourceDownloadURIStr), metadataTar, replicateIncarnation);
+          finalSegmentLocationURI, URIUtils.getUri(sourceDownloadURIStr), metadataTar, replicateFence);
       return;
     }
-    if (replicateIncarnation != null) {
+    if (replicateFence != null) {
       throw staleReplay(segmentName);
     }
     if (segmentZKMetadata.getStatus() != Status.COMMITTING) {
@@ -254,10 +254,10 @@ public class ZKOperator {
 
   private void completeReplicateReplay(String realtimeTableName, SegmentMetadata artifact, SegmentZKMetadata metadata,
       int expectedVersion, URI logicalArtifact, URI stagedArtifact, @Nullable File metadataTar,
-      @Nullable String replicateIncarnation)
+      @Nullable String replicateFence)
       throws Exception {
     String segmentName = metadata.getSegmentName();
-    if (replicateIncarnation == null || !replicateIncarnation.equals(metadata.getReplicateIncarnation())) {
+    if (replicateFence == null || !replicateFence.equals(metadata.getReplicateFence())) {
       throw staleReplay(segmentName);
     }
     validateReplayRange(metadata, artifact);
@@ -290,7 +290,7 @@ public class ZKOperator {
       throw staleReplay(segmentName);
     }
     SegmentZKMetadata current = new SegmentZKMetadata(latest);
-    if (!current.isReplicateMode() || !replicateIncarnation.equals(current.getReplicateIncarnation())
+    if (!current.isReplicateMode() || !replicateFence.equals(current.getReplicateFence())
         || current.getStatus() != Status.COMMITTING || StringUtils.isNotBlank(current.getDownloadUrl())) {
       throw staleReplay(segmentName);
     }

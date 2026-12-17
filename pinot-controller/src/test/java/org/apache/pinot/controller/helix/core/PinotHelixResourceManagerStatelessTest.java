@@ -2230,9 +2230,9 @@ public class PinotHelixResourceManagerStatelessTest extends ControllerTest {
               predecessor);
           ZNRecord original = _propertyStore.get(predecessorPath, metadataVersion, AccessOption.PERSISTENT);
           SegmentZKMetadata handoff = new SegmentZKMetadata(new ZNRecord(original));
-          handoff.setReplicateOwnerGeneration(2);
+          handoff.setReplicateFence("replacement-fence");
           SegmentZKMetadata sealed = new SegmentZKMetadata(new ZNRecord(original));
-          sealed.setReplicateOwnerGeneration(1);
+          sealed.setReplicateFence("original-fence");
           sealed.setStatus(sealedPhase);
           sealed.setEndOffset("100");
           SegmentZKMetadata initialSuccessor = new SegmentZKMetadata(successor);
@@ -2266,7 +2266,7 @@ public class PinotHelixResourceManagerStatelessTest extends ControllerTest {
           SegmentZKMetadata actualSuccessor = ZKMetadataProvider.getSegmentZKMetadata(_propertyStore,
               REMOVAL_TEST_TABLE, successor);
           IdealState actualAssignment = _helixResourceManager.getTableIdealState(REMOVAL_TEST_TABLE);
-          assertEquals(actual.getReplicateOwnerGeneration(), handoffFirst ? 2L : 1L);
+          assertEquals(actual.getReplicateFence(), handoffFirst ? "replacement-fence" : "original-fence");
           if (handoffFirst) {
             assertEquals(actual.getStatus(), Segment.Realtime.Status.IN_PROGRESS);
             assertNull(actualSuccessor);
